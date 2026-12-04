@@ -1,6 +1,6 @@
 # SafeHarbor
 
-SafeHarbor is a little backup program for Windows that I made because I got tired of copying folders around by hand and hoping I didn't forget one. You pick what you want backed up, pick where it goes, and it handles the rest. That's pretty much it.
+SafeHarbor is, to me, an open-source alternative to AutoFab's Backup program, for Windows. You pick what you want backed up, pick where it goes, and it handles the rest. That's pretty much it.
 
 Drives die. It's not a matter of if, it's when, and finding out you had NO backup of your pictures is honestly the worst feeling. So yeah, this is my answer to that.
 
@@ -54,4 +54,4 @@ The exe ends up in `target\release`.
 
 This is a personal project, so there are probably some rough edges. If something breaks or you have an idea, open an issue and I'll take a look when I can.
 
-Made by flyingpengz.
+And yes - I did use AI to help create this port. There is nothing wrong with using AI as a helper.
