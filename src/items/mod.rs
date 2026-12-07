@@ -75,6 +75,7 @@ pub enum Special {
     EnvVars,
     InstalledPrograms,
     OutlookProfiles,
+    PrintersList,
 }
 
 macro_rules! item {
@@ -184,7 +185,16 @@ pub fn catalog() -> Vec<Item> {
         item!("vlc", "VLC settings", Misc, Kind::Folder("%APPDATA%\\vlc")),
         // System (generated exports)
         item_in!("env_vars", "Environment variables (export)", Misc, Kind::Special(Special::EnvVars)),
-        item_in!("installed_programs", "Installed programs list", Misc, Kind::Special(Special::InstalledPrograms)),
+        item_in!("installed_programs", "Installed programs list", Public, Kind::Special(Special::InstalledPrograms)),
+        item!("printers_list", "Printers list", Public, Kind::Special(Special::PrintersList)),
+        // Public / shared data (everyone on this PC)
+        item!("common_documents", "Common Documents", Public, Kind::Folder("%PUBLIC%\\Documents")),
+        item!("common_desktop", "Common Desktop", Public, Kind::Folder("%PUBLIC%\\Desktop")),
+        item!("common_pictures", "Common Pictures", Public, Kind::Folder("%PUBLIC%\\Pictures")),
+        item!("common_videos", "Common Videos", Public, Kind::Folder("%PUBLIC%\\Videos")),
+        item!("common_music", "Common Music", Public, Kind::Folder("%PUBLIC%\\Music")),
+        item!("public_downloads", "Public Downloads", Public, Kind::Folder("%PUBLIC%\\Downloads")),
+        item_in!("system_fonts", "Installed fonts", Public, Kind::Folder("%WINDIR%\\Fonts")),
         // Passwords & keys
         item!("browser_passwords", "Saved browser passwords", Credentials, Kind::Special(Special::BrowserPasswords)),
         item!("wifi_keys", "Wi-Fi profiles & keys", Credentials, Kind::Special(Special::WifiKeys)),

@@ -55,20 +55,6 @@ fn cat_color(c: Category) -> Color32 {
     }
 }
 
-const CAT_ORDER: &[Category] = &[
-    Category::PersonalFolders,
-    Category::WebBrowsers,
-    Category::Mail,
-    Category::Cloud,
-    Category::Office,
-    Category::Developer,
-    Category::Chat,
-    Category::Games,
-    Category::Credentials,
-    Category::Misc,
-    Category::Public,
-];
-
 // ---- shared state between the UI and a running worker thread ----------------------------------
 
 #[derive(Default)]
@@ -121,6 +107,53 @@ struct ItemRow {
     category: Category,
     opt_in: bool,
     checked: bool,
+    /// A manual path override typed/browsed on the item card (empty = use the default location).
+    path_override: String,
+}
+
+/// The four item tabs, matching the reference grid.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ItemTab {
+    Users,
+    Public,
+    Extra,
+    Optional,
+}
+
+impl ItemTab {
+    fn title(self) -> &'static str {
+        match self {
+            ItemTab::Users => "User's data",
+            ItemTab::Public => "Public data",
+            ItemTab::Extra => "Extra files and folders",
+            ItemTab::Optional => "Optional items",
+        }
+    }
+}
+
+/// Items whose "source" is a generated export rather than a folder — no path field on their card.
+const SPECIAL_IDS: &[&str] = &[
+    "browser_passwords",
+    "wifi_keys",
+    "product_keys",
+    "env_vars",
+    "installed_programs",
+    "outlook_profiles",
+    "printers_list",
+];
+
+fn is_special(id: &str) -> bool {
+    SPECIAL_IDS.contains(&id)
+}
+
+/// Which tab an item belongs on.
+fn tab_of(row: &ItemRow) -> ItemTab {
+    match row.id {
+        "product_keys" | "wifi_keys" => ItemTab::Public,
+        _ if row.category == Category::Public => ItemTab::Public,
+        _ if row.category == Category::Credentials || row.opt_in => ItemTab::Optional,
+        _ => ItemTab::Users,
+    }
 }
 
 /// A profile found under the chosen source drive, with its tick state (step ②).
@@ -139,7 +172,10 @@ struct ReviewLine {
 pub struct SafeHarborApp {
     screen: Screen,
     step: Step,
+    item_tab: ItemTab,
     rows: Vec<ItemRow>,
+    extra_files: Vec<String>,
+    extra_folders: Vec<String>,
 
     // Step ① — source
     drives: Vec<String>,
@@ -215,6 +251,7 @@ impl SafeHarborApp {
                 category: i.category,
                 opt_in: i.opt_in,
                 checked: false,
+                path_override: String::new(),
             })
             .collect();
 
@@ -225,7 +262,10 @@ impl SafeHarborApp {
         let mut app = SafeHarborApp {
             screen: Screen::Home,
             step: Step::Source,
+            item_tab: ItemTab::Users,
             rows,
+            extra_files: Vec::new(),
+            extra_folders: Vec::new(),
             drives,
             src_drive,
             windows_dir,
@@ -359,6 +399,26 @@ impl SafeHarborApp {
         }
     }
 
+    /// The effective path override for an item against a profile: a manual card override wins,
+    /// otherwise the profile re-root (empty for the current-user fast path).
+    fn item_override(&self, row: &ItemRow, profile_root: &Path) -> String {
+        let manual = row.path_override.trim();
+        if !manual.is_empty() {
+            return crate::util::expand_env(manual);
+        }
+        self.reroot_override(row.id, profile_root)
+    }
+
+    /// The profile root used to show resolved paths on the item cards: the first ticked profile,
+    /// else the current user.
+    fn display_root(&self) -> PathBuf {
+        if let Some(p) = self.checked_profiles().first() {
+            self.profile_root(&p.name)
+        } else {
+            std::env::var("USERPROFILE").map(PathBuf::from).unwrap_or_default()
+        }
+    }
+
     /// Expand the subfolder template for a given profile into a relative path.
     fn expand_subfolder(&self, profile: &str) -> PathBuf {
         let date = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -409,10 +469,19 @@ impl SafeHarborApp {
                 .filter(|r| r.checked)
                 .map(|r| KnownItem {
                     id: r.id.to_string(),
-                    path_override: self.reroot_override(r.id, &root),
+                    path_override: self.item_override(r, &root),
                 })
                 .collect();
             jobs.push(job);
+        }
+        // Arbitrary extra files/folders (the "Extra" tab) ride along on the first job.
+        if let Some(first) = jobs.first_mut() {
+            for p in self.extra_files.iter().chain(self.extra_folders.iter()) {
+                let p = p.trim();
+                if !p.is_empty() {
+                    first.sources.push(PathBuf::from(p));
+                }
+            }
         }
         jobs
     }
@@ -423,7 +492,7 @@ impl SafeHarborApp {
         for p in self.checked_profiles() {
             let root = self.profile_root(&p.name);
             for r in self.rows.iter().filter(|r| r.checked) {
-                let ov = self.reroot_override(r.id, &root);
+                let ov = self.item_override(r, &root);
                 if let Ok(srcs) = items::resolve(r.id, &ov) {
                     let exists = srcs.iter().any(|s| s.path.exists());
                     lines.push(ReviewLine {
@@ -736,83 +805,6 @@ fn paint_logo(painter: &egui::Painter, center: Pos2) {
     }
 }
 
-/// Draw a simple line-art glyph for a category inside the coloured chip rect `c`.
-fn paint_glyph(p: &egui::Painter, c: Rect, cat: Category) {
-    let s = Stroke::new(1.5, GLYPH);
-    let cen = c.center();
-    let seg = |a: Pos2, b: Pos2| p.line_segment([a, b], s);
-    match cat {
-        Category::PersonalFolders | Category::Public => {
-            let body = Rect::from_min_max(c.min + egui::vec2(3.0, 6.0), c.max - egui::vec2(3.0, 3.5));
-            p.rect_stroke(body, CornerRadius::same(2), s, StrokeKind::Inside);
-            seg(c.min + egui::vec2(3.0, 6.0), c.min + egui::vec2(6.0, 4.0));
-            seg(c.min + egui::vec2(6.0, 4.0), c.min + egui::vec2(9.0, 6.0));
-        }
-        Category::WebBrowsers => {
-            let r = c.width() * 0.30;
-            p.circle_stroke(cen, r, s);
-            seg(Pos2::new(cen.x - r, cen.y), Pos2::new(cen.x + r, cen.y));
-            seg(Pos2::new(cen.x, cen.y - r), Pos2::new(cen.x, cen.y + r));
-        }
-        Category::Mail => {
-            let body = Rect::from_min_max(c.min + egui::vec2(3.0, 5.0), c.max - egui::vec2(3.0, 5.0));
-            p.rect_stroke(body, CornerRadius::same(1), s, StrokeKind::Inside);
-            seg(body.left_top(), body.center_top() + egui::vec2(0.0, 2.5));
-            seg(body.right_top(), body.center_top() + egui::vec2(0.0, 2.5));
-        }
-        Category::Cloud => {
-            p.circle_filled(cen + egui::vec2(-3.0, 0.5), 3.0, GLYPH);
-            p.circle_filled(cen + egui::vec2(0.5, -1.5), 4.0, GLYPH);
-            p.circle_filled(cen + egui::vec2(3.5, 0.5), 3.0, GLYPH);
-            p.rect_filled(
-                Rect::from_min_max(cen + egui::vec2(-5.5, 0.5), cen + egui::vec2(6.0, 3.5)),
-                CornerRadius::same(1),
-                GLYPH,
-            );
-        }
-        Category::Office => {
-            let body = Rect::from_min_max(c.min + egui::vec2(4.5, 3.5), c.max - egui::vec2(4.5, 3.0));
-            p.rect_stroke(body, CornerRadius::same(1), s, StrokeKind::Inside);
-            for k in 0..3 {
-                let y = body.top() + 3.0 + k as f32 * 3.0;
-                seg(Pos2::new(body.left() + 2.0, y), Pos2::new(body.right() - 2.0, y));
-            }
-        }
-        Category::Credentials => {
-            let bow = cen + egui::vec2(-2.5, -2.5);
-            p.circle_stroke(bow, 3.0, s);
-            seg(bow + egui::vec2(2.0, 2.0), c.max - egui::vec2(3.5, 3.5));
-            seg(c.max - egui::vec2(5.0, 3.5), c.max - egui::vec2(5.0, 1.5));
-            seg(c.max - egui::vec2(3.5, 3.5), c.max - egui::vec2(3.5, 1.8));
-        }
-        Category::Misc => {
-            for (dx, dy) in [(-2.5, -2.5), (2.5, -2.5), (-2.5, 2.5), (2.5, 2.5)] {
-                p.circle_filled(cen + egui::vec2(dx, dy), 1.4, GLYPH);
-            }
-        }
-        Category::Developer => {
-            seg(cen + egui::vec2(-2.0, -4.0), cen + egui::vec2(-6.0, 0.0));
-            seg(cen + egui::vec2(-6.0, 0.0), cen + egui::vec2(-2.0, 4.0));
-            seg(cen + egui::vec2(2.0, -4.0), cen + egui::vec2(6.0, 0.0));
-            seg(cen + egui::vec2(6.0, 0.0), cen + egui::vec2(2.0, 4.0));
-        }
-        Category::Chat => {
-            let body = Rect::from_min_max(c.min + egui::vec2(3.0, 3.5), c.max - egui::vec2(3.0, 5.5));
-            p.rect_stroke(body, CornerRadius::same(3), s, StrokeKind::Inside);
-            seg(Pos2::new(body.left() + 3.0, body.bottom()), Pos2::new(body.left() + 1.5, body.bottom() + 3.0));
-            seg(Pos2::new(body.left() + 1.5, body.bottom() + 3.0), Pos2::new(body.left() + 6.0, body.bottom()));
-        }
-        Category::Games => {
-            let body = Rect::from_min_max(c.min + egui::vec2(2.5, 6.0), c.max - egui::vec2(2.5, 5.0));
-            p.rect_stroke(body, CornerRadius::same(5), s, StrokeKind::Inside);
-            seg(cen + egui::vec2(-5.0, 1.0), cen + egui::vec2(-2.0, 1.0));
-            seg(cen + egui::vec2(-3.5, -0.5), cen + egui::vec2(-3.5, 2.5));
-            p.circle_filled(cen + egui::vec2(3.0, 2.0), 1.3, GLYPH);
-            p.circle_filled(cen + egui::vec2(5.0, 0.5), 1.3, GLYPH);
-        }
-    }
-}
-
 /// Line-art icon for a specific item id, drawn in `col` on a transparent background (for the
 /// review list). Falls back to a folder when the id isn't special-cased.
 fn paint_item_glyph(p: &egui::Painter, c: Rect, id: &str, col: Color32) {
@@ -932,36 +924,6 @@ fn checkbox_mark(p: &egui::Painter, rect: Rect, checked: bool) {
     }
 }
 
-/// One tick-row: a coloured category chip with a glyph, a label, and a check box. Returns true if
-/// clicked this frame.
-fn item_row(ui: &mut egui::Ui, checked: &mut bool, accent: Color32, cat: Category, label: &str) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::click());
-    let p = ui.painter();
-    if *checked {
-        p.rect_filled(rect, CornerRadius::same(6), ROW_SEL);
-    } else if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(6), ROW_HOVER);
-    }
-    let chip = Rect::from_center_size(Pos2::new(rect.left() + 17.0, rect.center().y), egui::vec2(18.0, 18.0));
-    p.rect_filled(chip, CornerRadius::same(4), accent);
-    paint_glyph(p, chip, cat);
-    p.text(
-        Pos2::new(rect.left() + 36.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(14.0),
-        TEXT,
-    );
-    let box_rect = Rect::from_center_size(Pos2::new(rect.right() - 15.0, rect.center().y), egui::vec2(16.0, 16.0));
-    checkbox_mark(p, box_rect, *checked);
-    if resp.clicked() {
-        *checked = !*checked;
-        true
-    } else {
-        false
-    }
-}
-
 fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
     let btn = egui::Button::new(egui::RichText::new(text).color(Color32::WHITE).size(14.0).strong())
         .fill(if enabled { ACCENT } else { Color32::from_rgb(0xA7, 0xC9, 0xC4) })
@@ -977,6 +939,18 @@ fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
         .corner_radius(CornerRadius::same(7))
         .min_size(egui::vec2(96.0, 32.0));
     ui.add(btn)
+}
+
+/// A small "…" browse button for item cards and compact fields. Returns true when clicked.
+fn tiny_browse(ui: &mut egui::Ui) -> bool {
+    ui.add(
+        egui::Button::new(egui::RichText::new("…").size(14.0).color(ACCENT_HOVER))
+            .fill(PANEL)
+            .stroke(Stroke::new(1.0, ACCENT))
+            .corner_radius(CornerRadius::same(5))
+            .min_size(egui::vec2(26.0, 20.0)),
+    )
+    .clicked()
 }
 
 fn styled_check(ui: &mut egui::Ui, value: &mut bool, label: &str) {
@@ -1263,8 +1237,9 @@ impl SafeHarborApp {
                     cols[1].label(egui::RichText::new("Or Windows directory").size(13.0).color(MUTED));
                     cols[1].add_space(8.0);
                     cols[1].horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.windows_dir).desired_width(ui.available_width() - 44.0));
-                        if ghost_button(ui, "📁").clicked() {
+                        let w = ui.available_width() - 34.0;
+                        ui.add(egui::TextEdit::singleline(&mut self.windows_dir).desired_width(w));
+                        if tiny_browse(ui) {
                             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                                 self.windows_dir = dir.display().to_string();
                             }
@@ -1318,57 +1293,214 @@ impl SafeHarborApp {
     // ---- backup step ② : items ----------------------------------------------------------------
 
     fn backup_items(&mut self, ui: &mut egui::Ui) {
+        // Tab bar + select-all/none for the active tab.
+        let active = self.item_tab;
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Tick what to back up").size(16.0).strong().color(TEXT));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ghost_button(ui, "None").clicked() {
-                    for r in &mut self.rows {
-                        r.checked = false;
-                    }
+            for t in [ItemTab::Users, ItemTab::Public, ItemTab::Extra, ItemTab::Optional] {
+                let sel = self.item_tab == t;
+                let b = egui::Button::new(
+                    egui::RichText::new(t.title())
+                        .size(13.0)
+                        .color(if sel { ACCENT_HOVER } else { MUTED })
+                        .strong(),
+                )
+                .fill(if sel { ROW_SEL } else { PANEL })
+                .corner_radius(CornerRadius::same(7))
+                .min_size(egui::vec2(0.0, 28.0));
+                if ui.add(b).clicked() {
+                    self.item_tab = t;
                 }
-                if ghost_button(ui, "All").clicked() {
-                    for r in &mut self.rows {
-                        r.checked = true;
+            }
+            if active != ItemTab::Extra {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ghost_button(ui, "None").clicked() {
+                        for r in self.rows.iter_mut().filter(|r| tab_of(r) == active) {
+                            r.checked = false;
+                        }
                     }
-                }
-                ui.label(egui::RichText::new(format!("{} selected", self.checked_count())).color(MUTED));
-            });
+                    if ghost_button(ui, "All").clicked() {
+                        for r in self.rows.iter_mut().filter(|r| tab_of(r) == active) {
+                            r.checked = true;
+                        }
+                    }
+                });
+            }
         });
         ui.add_space(8.0);
 
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for &cat in CAT_ORDER {
-                if !self.rows.iter().any(|r| r.category == cat) {
-                    continue;
+        if self.item_tab == ItemTab::Extra {
+            self.extra_panel(ui);
+            return;
+        }
+
+        // Gather display data for the active tab (avoids borrowing self.rows while rendering).
+        let root = self.display_root();
+        struct Card {
+            idx: usize,
+            id: &'static str,
+            label: &'static str,
+            cat: Category,
+            special: bool,
+            checked: bool,
+            path: String,
+            exists: bool,
+        }
+        let mut cards: Vec<Card> = Vec::new();
+        for (idx, r) in self.rows.iter().enumerate() {
+            if tab_of(r) != self.item_tab {
+                continue;
+            }
+            let special = is_special(r.id);
+            let (path, exists) = if special {
+                (String::new(), true)
+            } else {
+                let ov = self.item_override(r, &root);
+                match items::resolve(r.id, &ov) {
+                    Ok(s) => (
+                        s.first().map(|x| x.path.display().to_string()).unwrap_or_default(),
+                        s.iter().any(|x| x.path.exists()),
+                    ),
+                    Err(_) => (String::new(), false),
                 }
-                card_frame()
-                    .outer_margin(Margin { top: 0, bottom: 8, left: 0, right: 0 })
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
-                            ui.painter().rect_filled(
-                                Rect::from_center_size(r.center(), egui::vec2(12.0, 12.0)),
-                                CornerRadius::same(3),
-                                cat_color(cat),
-                            );
-                            ui.label(egui::RichText::new(cat.title()).size(14.0).strong().color(TEXT));
-                            if cat == Category::Credentials {
-                                ui.label(
-                                    egui::RichText::new("· reads only your own machine, stays in your backup")
-                                        .size(11.5)
-                                        .italics()
-                                        .color(MUTED),
-                                );
-                            }
-                        });
-                        ui.add_space(4.0);
-                        let color = cat_color(cat);
-                        for row in self.rows.iter_mut().filter(|r| r.category == cat) {
-                            item_row(ui, &mut row.checked, color, cat, row.label);
-                        }
-                    });
+            };
+            cards.push(Card { idx, id: r.id, label: r.label, cat: r.category, special, checked: r.checked, path, exists });
+        }
+
+        enum Act {
+            Toggle(usize),
+            Browse(usize),
+        }
+        let mut acts: Vec<Act> = Vec::new();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if cards.is_empty() {
+                ui.label(egui::RichText::new("Nothing in this tab.").color(MUTED).size(12.5));
+            }
+            for chunk in cards.chunks(3) {
+                ui.columns(3, |cols| {
+                    for (i, card) in chunk.iter().enumerate() {
+                        let cui = &mut cols[i];
+                        let bg = if card.checked {
+                            ROW_SEL
+                        } else if !card.special && !card.exists {
+                            Color32::from_rgb(0xEC, 0xEF, 0xF1)
+                        } else {
+                            CARD
+                        };
+                        let txtcol = if !card.special && !card.exists { MUTED } else { TEXT };
+                        egui::Frame::NONE
+                            .fill(bg)
+                            .stroke(Stroke::new(1.0, BORDER))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(8))
+                            .show(cui, |ui| {
+                                ui.set_min_height(if card.special { 28.0 } else { 44.0 });
+                                ui.horizontal(|ui| {
+                                    let (r, resp) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::click());
+                                    checkbox_mark(ui.painter(), r, card.checked);
+                                    if resp.clicked() {
+                                        acts.push(Act::Toggle(card.idx));
+                                    }
+                                    ui.add_space(4.0);
+                                    let lbl = ui.add(
+                                        egui::Label::new(egui::RichText::new(card.label).size(12.5).color(txtcol))
+                                            .truncate()
+                                            .sense(Sense::click()),
+                                    );
+                                    if lbl.clicked() {
+                                        acts.push(Act::Toggle(card.idx));
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let (ir, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), Sense::hover());
+                                        paint_item_glyph(ui.painter(), ir, card.id, cat_color(card.cat));
+                                    });
+                                });
+                                if !card.special {
+                                    ui.horizontal(|ui| {
+                                        let btn_w = 30.0;
+                                        let path_w = (ui.available_width() - btn_w).max(20.0);
+                                        ui.allocate_ui(egui::vec2(path_w, 18.0), |ui| {
+                                            let (txt, col) = if card.exists {
+                                                (card.path.clone(), MUTED)
+                                            } else {
+                                                ("Not found".to_string(), ERR_COL)
+                                            };
+                                            ui.add(egui::Label::new(egui::RichText::new(txt).size(10.5).color(col)).truncate());
+                                        });
+                                        if tiny_browse(ui) {
+                                            acts.push(Act::Browse(card.idx));
+                                        }
+                                    });
+                                }
+                            });
+                    }
+                });
+                ui.add_space(8.0);
             }
         });
+
+        for a in acts {
+            match a {
+                Act::Toggle(idx) => self.rows[idx].checked = !self.rows[idx].checked,
+                Act::Browse(idx) => {
+                    if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                        self.rows[idx].path_override = d.display().to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    /// The "Extra files and folders" tab: add arbitrary files/folders of your own.
+    fn extra_panel(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            egui::RichText::new("Add files or folders of your own — they're copied alongside the ticked items.")
+                .size(12.5)
+                .color(MUTED),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ghost_button(ui, "Add file…").clicked() {
+                if let Some(f) = rfd::FileDialog::new().pick_file() {
+                    self.extra_files.push(f.display().to_string());
+                }
+            }
+            if ghost_button(ui, "Add folder…").clicked() {
+                if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                    self.extra_folders.push(d.display().to_string());
+                }
+            }
+        });
+        ui.add_space(8.0);
+
+        let mut rm_file: Option<usize> = None;
+        let mut rm_folder: Option<usize> = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if self.extra_files.is_empty() && self.extra_folders.is_empty() {
+                ui.label(egui::RichText::new("Nothing added yet.").color(MUTED).size(12.5));
+            }
+            for (i, f) in self.extra_files.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if ghost_button(ui, "Remove").clicked() {
+                        rm_file = Some(i);
+                    }
+                    ui.label(egui::RichText::new(format!("File   {f}")).size(12.5).color(TEXT));
+                });
+            }
+            for (i, d) in self.extra_folders.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if ghost_button(ui, "Remove").clicked() {
+                        rm_folder = Some(i);
+                    }
+                    ui.label(egui::RichText::new(format!("Folder {d}")).size(12.5).color(TEXT));
+                });
+            }
+        });
+        if let Some(i) = rm_file {
+            self.extra_files.remove(i);
+        }
+        if let Some(i) = rm_folder {
+            self.extra_folders.remove(i);
+        }
     }
 
     // ---- backup step ③ : review ---------------------------------------------------------------

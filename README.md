@@ -24,7 +24,7 @@ Your settings and logs live in `%APPDATA%\SafeHarbor`.
 
 ## Using it
 
-Double-click `safeharbor.exe` for the window: an Items tab with tick-boxes for everything it knows about, an Options tab for where the backup goes and what to skip, and a Run tab with a live log and progress bar.
+Double-click `safeharbor.exe` for the window. Pick Back up / Restore / Transfer, then the backup wizard walks you through it: choose the source drive and which user profile(s) to pull from, pick where the backup goes, tick what you want across four tabs (User's data, Public data, Extra files and folders, Optional items), and review the exact list before you hit Launch. There's a live log and progress bar while it runs.
 
 If you like the command line:
 

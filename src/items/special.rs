@@ -31,6 +31,7 @@ pub fn resolve_special(item: &Item, special: Special) -> Result<Vec<Source>> {
         Special::EnvVars => crate::items::sysinfo::export_env_vars(&dir)?,
         Special::InstalledPrograms => crate::items::sysinfo::export_installed_programs(&dir)?,
         Special::OutlookProfiles => crate::items::sysinfo::export_outlook_profiles(&dir)?,
+        Special::PrintersList => crate::items::sysinfo::export_printers(&dir)?,
     }
     let rel_base = dir.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     Ok(vec![Source {

@@ -69,6 +69,30 @@ Format-Table -AutoSize | Out-File -Encoding UTF8 -FilePath '{}'",
     Ok(())
 }
 
+/// Write a readable list of installed printers (name, driver, port) via PowerShell.
+#[cfg(windows)]
+pub fn export_printers(dir: &Path) -> Result<()> {
+    let out = dir.join("printers.txt");
+    let script = format!(
+        "Get-Printer -ErrorAction SilentlyContinue | \
+Select-Object Name,DriverName,PortName,Shared | Format-Table -AutoSize | \
+Out-File -Encoding UTF8 -FilePath '{}'",
+        out.to_string_lossy().replace('\'', "''")
+    );
+    let _ = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output();
+    if !out.exists() {
+        std::fs::write(&out, "Could not enumerate printers on this machine.\n")?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn export_printers(_dir: &Path) -> Result<()> {
+    Ok(())
+}
+
 #[cfg(not(windows))]
 pub fn export_env_vars(_dir: &Path) -> Result<()> {
     Ok(())
