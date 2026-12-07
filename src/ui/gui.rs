@@ -44,6 +44,9 @@ fn cat_color(c: Category) -> Color32 {
         Category::Mail => Color32::from_rgb(0x8E, 0x5B, 0xC9),
         Category::Cloud => Color32::from_rgb(0x2A, 0x9D, 0xB5),
         Category::Office => Color32::from_rgb(0x3F, 0xA6, 0x5C),
+        Category::Developer => Color32::from_rgb(0x4E, 0x63, 0x8A),
+        Category::Chat => Color32::from_rgb(0x2E, 0xA6, 0x87),
+        Category::Games => Color32::from_rgb(0xC9, 0x5C, 0x8A),
         Category::Misc => Color32::from_rgb(0x7A, 0x86, 0x90),
         Category::Public => Color32::from_rgb(0xB5, 0x7A, 0x2A),
         Category::Credentials => Color32::from_rgb(0xC8, 0x4A, 0x4A),
@@ -56,6 +59,9 @@ const CAT_ORDER: &[Category] = &[
     Category::Mail,
     Category::Cloud,
     Category::Office,
+    Category::Developer,
+    Category::Chat,
+    Category::Games,
     Category::Credentials,
     Category::Misc,
     Category::Public,
@@ -110,6 +116,7 @@ struct ItemRow {
     id: &'static str,
     label: &'static str,
     category: Category,
+    opt_in: bool,
     checked: bool,
 }
 
@@ -137,16 +144,22 @@ pub struct SafeHarborApp {
     log_lines: Vec<(Level, String)>,
     status: String,
     op: Option<Op>,
+    boat: Option<egui::TextureHandle>,
 }
 
 impl SafeHarborApp {
-    fn new() -> Self {
+    fn new(ctx: &egui::Context) -> Self {
+        let boat = boat_rgba().map(|(rgba, w, h)| {
+            let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            ctx.load_texture("boat", img, egui::TextureOptions::LINEAR)
+        });
         let rows: Vec<ItemRow> = items::catalog()
             .into_iter()
             .map(|i| ItemRow {
                 id: i.id,
                 label: i.label,
                 category: i.category,
+                opt_in: i.opt_in,
                 checked: false,
             })
             .collect();
@@ -167,7 +180,7 @@ impl SafeHarborApp {
             dest: String::new(),
             as_zip: false,
             dated: true,
-            exclusions: "*.tmp\n**/node_modules/**".to_string(),
+            exclusions: "*.tmp\n*.ost\n**/node_modules/**\n**/Cache/**\n**/GPUCache/**\n**/Code Cache/**".to_string(),
             finish_sound: None,
             play_on_finish: false,
             restore_zip: None,
@@ -180,6 +193,7 @@ impl SafeHarborApp {
             log_lines: Vec::new(),
             status: "Ready.".to_string(),
             op: None,
+            boat,
         };
         app.auto_select_present();
         app
@@ -190,7 +204,7 @@ impl SafeHarborApp {
     fn auto_select_present(&mut self) {
         let mut found = 0;
         for r in &mut self.rows {
-            if r.category == Category::Credentials {
+            if r.category == Category::Credentials || r.opt_in {
                 continue;
             }
             let present = items::resolve(r.id, "")
@@ -447,6 +461,65 @@ fn paint_glyph(p: &egui::Painter, c: Rect, cat: Category) {
                 p.circle_filled(cen + egui::vec2(dx, dy), 1.4, GLYPH);
             }
         }
+        Category::Developer => {
+            // code brackets < >
+            seg(cen + egui::vec2(-2.0, -4.0), cen + egui::vec2(-6.0, 0.0));
+            seg(cen + egui::vec2(-6.0, 0.0), cen + egui::vec2(-2.0, 4.0));
+            seg(cen + egui::vec2(2.0, -4.0), cen + egui::vec2(6.0, 0.0));
+            seg(cen + egui::vec2(6.0, 0.0), cen + egui::vec2(2.0, 4.0));
+        }
+        Category::Chat => {
+            // speech bubble
+            let body = Rect::from_min_max(c.min + egui::vec2(3.0, 3.5), c.max - egui::vec2(3.0, 5.5));
+            p.rect_stroke(body, CornerRadius::same(3), s, StrokeKind::Inside);
+            seg(Pos2::new(body.left() + 3.0, body.bottom()), Pos2::new(body.left() + 1.5, body.bottom() + 3.0));
+            seg(Pos2::new(body.left() + 1.5, body.bottom() + 3.0), Pos2::new(body.left() + 6.0, body.bottom()));
+        }
+        Category::Games => {
+            // gamepad
+            let body = Rect::from_min_max(c.min + egui::vec2(2.5, 6.0), c.max - egui::vec2(2.5, 5.0));
+            p.rect_stroke(body, CornerRadius::same(5), s, StrokeKind::Inside);
+            seg(cen + egui::vec2(-5.0, 1.0), cen + egui::vec2(-2.0, 1.0));
+            seg(cen + egui::vec2(-3.5, -0.5), cen + egui::vec2(-3.5, 2.5));
+            p.circle_filled(cen + egui::vec2(3.0, 2.0), 1.3, GLYPH);
+            p.circle_filled(cen + egui::vec2(5.0, 0.5), 1.3, GLYPH);
+        }
+    }
+}
+
+/// Draw a backup (0) / restore (1) / transfer (2) action glyph inside the chip rect `c`.
+fn paint_action_glyph(p: &egui::Painter, c: Rect, action: u8) {
+    let s = Stroke::new(2.0, GLYPH);
+    let cen = c.center();
+    let seg = |a: Pos2, b: Pos2| p.line_segment([a, b], s);
+    match action {
+        0 => {
+            // down arrow into a tray
+            seg(Pos2::new(cen.x, cen.y - 9.0), Pos2::new(cen.x, cen.y + 2.0));
+            seg(Pos2::new(cen.x - 4.0, cen.y - 2.0), Pos2::new(cen.x, cen.y + 2.0));
+            seg(Pos2::new(cen.x + 4.0, cen.y - 2.0), Pos2::new(cen.x, cen.y + 2.0));
+            seg(Pos2::new(cen.x - 8.0, cen.y + 4.0), Pos2::new(cen.x - 8.0, cen.y + 8.0));
+            seg(Pos2::new(cen.x - 8.0, cen.y + 8.0), Pos2::new(cen.x + 8.0, cen.y + 8.0));
+            seg(Pos2::new(cen.x + 8.0, cen.y + 8.0), Pos2::new(cen.x + 8.0, cen.y + 4.0));
+        }
+        1 => {
+            // circular restore arrow (up arrow out of a tray)
+            seg(Pos2::new(cen.x, cen.y + 9.0), Pos2::new(cen.x, cen.y - 2.0));
+            seg(Pos2::new(cen.x - 4.0, cen.y + 2.0), Pos2::new(cen.x, cen.y - 2.0));
+            seg(Pos2::new(cen.x + 4.0, cen.y + 2.0), Pos2::new(cen.x, cen.y - 2.0));
+            seg(Pos2::new(cen.x - 8.0, cen.y - 8.0), Pos2::new(cen.x - 8.0, cen.y - 4.0));
+            seg(Pos2::new(cen.x - 8.0, cen.y - 8.0), Pos2::new(cen.x + 8.0, cen.y - 8.0));
+            seg(Pos2::new(cen.x + 8.0, cen.y - 8.0), Pos2::new(cen.x + 8.0, cen.y - 4.0));
+        }
+        _ => {
+            // two arrows (transfer): top → , bottom ←
+            seg(Pos2::new(cen.x - 8.0, cen.y - 4.0), Pos2::new(cen.x + 8.0, cen.y - 4.0));
+            seg(Pos2::new(cen.x + 8.0, cen.y - 4.0), Pos2::new(cen.x + 4.0, cen.y - 7.5));
+            seg(Pos2::new(cen.x + 8.0, cen.y - 4.0), Pos2::new(cen.x + 4.0, cen.y - 0.5));
+            seg(Pos2::new(cen.x + 8.0, cen.y + 4.0), Pos2::new(cen.x - 8.0, cen.y + 4.0));
+            seg(Pos2::new(cen.x - 8.0, cen.y + 4.0), Pos2::new(cen.x - 4.0, cen.y + 0.5));
+            seg(Pos2::new(cen.x - 8.0, cen.y + 4.0), Pos2::new(cen.x - 4.0, cen.y + 7.5));
+        }
     }
 }
 
@@ -546,17 +619,28 @@ impl eframe::App for SafeHarborApp {
             .show(ui, |ui| {
                 let rect = ui.max_rect();
                 paint_gradient(ui.painter(), rect, HEADER_TOP, HEADER_BOT);
-                paint_logo(ui.painter(), Pos2::new(rect.left() + 36.0, rect.center().y));
+                if let Some(boat) = &self.boat {
+                    let bs = 46.0;
+                    let br = Rect::from_center_size(Pos2::new(rect.left() + 38.0, rect.center().y), egui::vec2(bs, bs));
+                    ui.painter().image(
+                        boat.id(),
+                        br,
+                        Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    paint_logo(ui.painter(), Pos2::new(rect.left() + 36.0, rect.center().y));
+                }
                 let p = ui.painter();
                 p.text(
-                    Pos2::new(rect.left() + 66.0, rect.center().y - 9.0),
+                    Pos2::new(rect.left() + 70.0, rect.center().y - 9.0),
                     Align2::LEFT_CENTER,
                     "SafeHarbor",
                     FontId::proportional(24.0),
                     Color32::WHITE,
                 );
                 p.text(
-                    Pos2::new(rect.left() + 68.0, rect.center().y + 13.0),
+                    Pos2::new(rect.left() + 72.0, rect.center().y + 13.0),
                     Align2::LEFT_CENTER,
                     "Back up what matters. Put it back when it counts.",
                     FontId::proportional(12.5),
@@ -652,50 +736,46 @@ impl SafeHarborApp {
         ui.add_space(14.0);
 
         let choices = [
-            (Screen::Backup, Category::PersonalFolders, "Back up", "Copy your files somewhere safe."),
-            (Screen::Restore, Category::Cloud, "Restore", "Put a backup back where it belongs."),
-            (Screen::Transfer, Category::Public, "Transfer", "Move one user's data to another."),
+            (Screen::Backup, 0u8, ACCENT, "Back up", "Copy your files somewhere safe."),
+            (Screen::Restore, 1u8, Color32::from_rgb(0x3B, 0x82, 0xC4), "Restore", "Put a backup back where it belongs."),
+            (Screen::Transfer, 2u8, Color32::from_rgb(0xB5, 0x7A, 0x2A), "Transfer", "Move one user's data to another."),
         ];
-        let gap = 14.0;
-        let w = (ui.available_width() - gap * (choices.len() as f32 - 1.0)) / choices.len() as f32;
-        ui.horizontal(|ui| {
-            for (i, (screen, icon_cat, title, sub)) in choices.into_iter().enumerate() {
-                if i > 0 {
-                    ui.add_space(gap);
-                }
-                if self.choice_card(ui, w, icon_cat, title, sub) {
-                    self.screen = screen;
-                }
+        for (screen, action, accent, title, sub) in choices {
+            if self.choice_row(ui, action, accent, title, sub) {
+                self.screen = screen;
             }
-        });
+            ui.add_space(10.0);
+        }
     }
 
-    fn choice_card(&self, ui: &mut egui::Ui, w: f32, icon_cat: Category, title: &str, sub: &str) -> bool {
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 168.0), Sense::click());
+    fn choice_row(&self, ui: &mut egui::Ui, action: u8, accent: Color32, title: &str, sub: &str) -> bool {
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 82.0), Sense::click());
         let p = ui.painter();
-        let (fill, border) = if resp.hovered() {
-            (ROW_SEL, ACCENT)
-        } else {
-            (CARD, BORDER)
-        };
+        let (fill, border) = if resp.hovered() { (ROW_SEL, ACCENT) } else { (CARD, BORDER) };
         p.rect_filled(rect, CornerRadius::same(12), fill);
         p.rect_stroke(rect, CornerRadius::same(12), Stroke::new(1.0, border), StrokeKind::Inside);
-        let chip = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 48.0), egui::vec2(48.0, 48.0));
-        p.rect_filled(chip, CornerRadius::same(12), cat_color(icon_cat));
-        // scale the glyph up for the big chip by drawing into an inset
-        paint_glyph(p, chip.shrink(13.0), icon_cat);
+        let chip = Rect::from_center_size(Pos2::new(rect.left() + 48.0, rect.center().y), egui::vec2(46.0, 46.0));
+        p.rect_filled(chip, CornerRadius::same(12), accent);
+        paint_action_glyph(p, chip, action);
         p.text(
-            Pos2::new(rect.center().x, rect.top() + 96.0),
-            Align2::CENTER_CENTER,
+            Pos2::new(rect.left() + 90.0, rect.center().y - 11.0),
+            Align2::LEFT_CENTER,
             title,
             FontId::proportional(17.0),
             TEXT,
         );
         p.text(
-            Pos2::new(rect.center().x, rect.top() + 122.0),
-            Align2::CENTER_CENTER,
+            Pos2::new(rect.left() + 90.0, rect.center().y + 12.0),
+            Align2::LEFT_CENTER,
             sub,
             FontId::proportional(12.5),
+            MUTED,
+        );
+        p.text(
+            Pos2::new(rect.right() - 16.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            "›",
+            FontId::proportional(22.0),
             MUTED,
         );
         resp.clicked()
@@ -991,23 +1071,52 @@ use std::os::windows::ffi::OsStrExt;
 #[cfg(not(windows))]
 fn play_sound(_path: &Path) {}
 
+// ---- assets: boat icon + Inter font -----------------------------------------------------------
+
+/// Decode the bundled boat PNG into (rgba, width, height).
+fn boat_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    let bytes = include_bytes!("../../assets/safeharbor.png");
+    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (w, h) = img.dimensions();
+    Some((img.into_raw(), w, h))
+}
+
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "inter".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../../assets/fonts/Inter.ttf"))),
+    );
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .insert(0, "inter".to_owned());
+    ctx.set_fonts(fonts);
+}
+
 // ---- launch -----------------------------------------------------------------------------------
 
 /// Launch the window. Returns when the user closes it.
 pub fn run() -> anyhow::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([900.0, 640.0])
+        .with_min_inner_size([720.0, 500.0])
+        .with_title("SafeHarbor");
+    if let Some((rgba, width, height)) = boat_rgba() {
+        viewport = viewport.with_icon(egui::IconData { rgba, width, height });
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([900.0, 640.0])
-            .with_min_inner_size([720.0, 500.0])
-            .with_title("SafeHarbor"),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
         "SafeHarbor",
         options,
         Box::new(|cc| {
+            install_fonts(&cc.egui_ctx);
             install_theme(&cc.egui_ctx);
-            Ok(Box::new(SafeHarborApp::new()))
+            Ok(Box::new(SafeHarborApp::new(&cc.egui_ctx)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("GUI error: {e}"))?;

@@ -16,6 +16,9 @@ pub struct Item {
     pub id: &'static str,
     pub label: &'static str,
     pub category: Category,
+    /// When true, the item is never ticked automatically (sensitive, or large/slow): the user
+    /// opts in. Passwords & keys are always opt-in regardless of this flag.
+    pub opt_in: bool,
     kind: Kind,
 }
 
@@ -27,6 +30,9 @@ pub enum Category {
     Mail,
     Cloud,
     Office,
+    Developer,
+    Chat,
+    Games,
     Misc,
     Public,
     Credentials,
@@ -40,6 +46,9 @@ impl Category {
             Category::Mail => "Mail",
             Category::Cloud => "Cloud storage",
             Category::Office => "Office",
+            Category::Developer => "Developer",
+            Category::Chat => "Chat & calls",
+            Category::Games => "Games",
             Category::Misc => "Misc",
             Category::Public => "Public / shared",
             Category::Credentials => "Passwords & keys",
@@ -63,6 +72,9 @@ pub enum Special {
     BrowserPasswords,
     WifiKeys,
     ProductKeys,
+    EnvVars,
+    InstalledPrograms,
+    OutlookProfiles,
 }
 
 macro_rules! item {
@@ -71,6 +83,20 @@ macro_rules! item {
             id: $id,
             label: $label,
             category: Category::$cat,
+            opt_in: false,
+            kind: $kind,
+        }
+    };
+}
+
+/// Like `item!`, but never auto-ticked (sensitive or large/slow).
+macro_rules! item_in {
+    ($id:literal, $label:literal, $cat:ident, $kind:expr) => {
+        Item {
+            id: $id,
+            label: $label,
+            category: Category::$cat,
+            opt_in: true,
             kind: $kind,
         }
     };
@@ -116,9 +142,59 @@ pub fn catalog() -> Vec<Item> {
         item!("word_dictionaries", "Custom dictionaries", Office, Kind::Folder("%APPDATA%\\Microsoft\\UProof")),
         item!("quicklaunch", "Quick Launch", Office, Kind::Folder("%APPDATA%\\Microsoft\\Internet Explorer\\Quick Launch")),
         // Passwords & keys (resolved by dedicated modules)
+        // Personal folders (more)
+        item!("saved_games", "Saved Games", PersonalFolders, Kind::Folder("%USERPROFILE%\\Saved Games")),
+        item!("links", "Links", PersonalFolders, Kind::Folder("%USERPROFILE%\\Links")),
+        item!("contacts", "Contacts", PersonalFolders, Kind::Folder("%USERPROFILE%\\Contacts")),
+        item!("searches", "Saved searches", PersonalFolders, Kind::Folder("%USERPROFILE%\\Searches")),
+        item!("screenshots", "Screenshots", PersonalFolders, Kind::Folder("%USERPROFILE%\\Pictures\\Screenshots")),
+        item!("camera_roll", "Camera Roll", PersonalFolders, Kind::Folder("%USERPROFILE%\\Pictures\\Camera Roll")),
+        item!("game_captures", "Game captures", PersonalFolders, Kind::Folder("%USERPROFILE%\\Videos\\Captures")),
+        // Browsers (more)
+        item!("operagx", "Opera GX", WebBrowsers, Kind::Folder("%APPDATA%\\Opera Software\\Opera GX Stable")),
+        // Outlook (thorough)
+        item!("outlook_config", "Outlook rules, templates & send/receive", Mail, Kind::FolderShallow("%APPDATA%\\Microsoft\\Outlook")),
+        item_in!("outlook_profiles", "Outlook accounts & settings (export)", Mail, Kind::Special(Special::OutlookProfiles)),
+        // Developer
+        item!("vscode", "VS Code settings", Developer, Kind::Folder("%APPDATA%\\Code\\User")),
+        item!("windows_terminal", "Windows Terminal settings", Developer, Kind::Folder("%LOCALAPPDATA%\\Packages\\Microsoft.WindowsTerminal_8wekyb3d8bbwe\\LocalState")),
+        item!("powershell_profile", "PowerShell 7 profile", Developer, Kind::Folder("%USERPROFILE%\\Documents\\PowerShell")),
+        item!("winps_profile", "Windows PowerShell profile", Developer, Kind::Folder("%USERPROFILE%\\Documents\\WindowsPowerShell")),
+        item!("gitconfig", "Git config (.gitconfig)", Developer, Kind::Folder("%USERPROFILE%\\.gitconfig")),
+        item!("npmrc", "npm config (.npmrc)", Developer, Kind::Folder("%USERPROFILE%\\.npmrc")),
+        item!("jetbrains", "JetBrains IDE settings", Developer, Kind::Folder("%APPDATA%\\JetBrains")),
+        // Chat & calls
+        item!("discord", "Discord", Chat, Kind::Folder("%APPDATA%\\discord")),
+        item!("slack", "Slack", Chat, Kind::Folder("%APPDATA%\\Slack")),
+        item!("signal", "Signal", Chat, Kind::Folder("%APPDATA%\\Signal")),
+        item!("telegram", "Telegram Desktop", Chat, Kind::Folder("%APPDATA%\\Telegram Desktop")),
+        item!("teams", "Microsoft Teams", Chat, Kind::Folder("%APPDATA%\\Microsoft\\Teams")),
+        item!("whatsapp", "WhatsApp", Chat, Kind::Folder("%APPDATA%\\WhatsApp")),
+        item!("zoom", "Zoom", Chat, Kind::Folder("%APPDATA%\\Zoom")),
+        // Games
+        item!("my_games", "Game saves (Documents\\My Games)", Games, Kind::Folder("%USERPROFILE%\\Documents\\My Games")),
+        item!("minecraft_saves", "Minecraft saves", Games, Kind::Folder("%APPDATA%\\.minecraft\\saves")),
+        item_in!("minecraft_all", "Minecraft (whole .minecraft)", Games, Kind::Folder("%APPDATA%\\.minecraft")),
+        item_in!("curseforge", "CurseForge instances", Games, Kind::Folder("%USERPROFILE%\\curseforge\\minecraft\\Instances")),
+        item_in!("steam_userdata", "Steam user data", Games, Kind::Folder("%PROGRAMFILES(X86)%\\Steam\\userdata")),
+        // Media & tools
+        item!("obs", "OBS Studio", Misc, Kind::Folder("%APPDATA%\\obs-studio")),
+        item!("notepadpp", "Notepad++", Misc, Kind::Folder("%APPDATA%\\Notepad++")),
+        item!("audacity", "Audacity", Misc, Kind::Folder("%APPDATA%\\audacity")),
+        item!("vlc", "VLC settings", Misc, Kind::Folder("%APPDATA%\\vlc")),
+        // System (generated exports)
+        item_in!("env_vars", "Environment variables (export)", Misc, Kind::Special(Special::EnvVars)),
+        item_in!("installed_programs", "Installed programs list", Misc, Kind::Special(Special::InstalledPrograms)),
+        // Passwords & keys
         item!("browser_passwords", "Saved browser passwords", Credentials, Kind::Special(Special::BrowserPasswords)),
         item!("wifi_keys", "Wi-Fi profiles & keys", Credentials, Kind::Special(Special::WifiKeys)),
         item!("product_keys", "Windows/Office product keys", Credentials, Kind::Special(Special::ProductKeys)),
+        item_in!("ssh_keys", "SSH keys (.ssh)", Credentials, Kind::Folder("%USERPROFILE%\\.ssh")),
+        item_in!("aws_creds", "AWS credentials (.aws)", Credentials, Kind::Folder("%USERPROFILE%\\.aws")),
+        item_in!("azure_creds", "Azure CLI (.azure)", Credentials, Kind::Folder("%USERPROFILE%\\.azure")),
+        item_in!("kube_config", "Kubernetes config (.kube)", Credentials, Kind::Folder("%USERPROFILE%\\.kube")),
+        item_in!("docker_config", "Docker config (.docker)", Credentials, Kind::Folder("%USERPROFILE%\\.docker")),
+        item_in!("filezilla", "FileZilla sites", Credentials, Kind::Folder("%APPDATA%\\FileZilla")),
     ]
 }
 
@@ -165,4 +241,5 @@ pub mod browsers;
 pub mod credentials;
 pub mod productkeys;
 pub mod special;
+pub mod sysinfo;
 pub mod wifi;

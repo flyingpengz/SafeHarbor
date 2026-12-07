@@ -9,7 +9,7 @@ This is a from-scratch rewrite (0.2). The old version is still around on the `le
 ## What it does
 
 - Backs up whatever files and folders you pick — either a straight folder copy or packed into a zip
-- Has tick-boxes for the usual stuff (Documents, Desktop, Pictures, Downloads) and for your Chrome, Edge, Brave, Vivaldi, Firefox and Thunderbird profiles, so you're not digging through AppData yourself
+- Has tick-boxes for the usual stuff (Documents, Desktop, Pictures, Downloads), your browsers (Chrome, Edge, Brave, Vivaldi, Firefox, Opera GX…), mail (Thunderbird, a thorough Outlook grab — data files, signatures, rules, templates, and an account-settings export), plus dev configs (VS Code, Windows Terminal, Git, SSH), chat apps (Discord, Slack, Signal, Telegram, Teams), and game saves (Documents\My Games, Minecraft, Steam) — so you're not digging through AppData yourself
 - Can back up the things people always forget: your saved browser passwords, your Wi-Fi networks, and your Windows product key — all read straight off your own machine, nothing leaves it
 - Skips junk with patterns like `*.tmp` or `**/node_modules/**`
 - Makes a fresh dated backup each run and cleans up the old ones so your drive doesn't fill up
@@ -64,3 +64,5 @@ The release build is what asks for administrator; debug builds don't, which keep
 ## License
 
 MIT. Do what you like with it.
+
+The UI font is [Inter](https://rsms.me/inter/) by Rasmus Andersson, bundled under the SIL Open Font License 1.1 (see `assets/fonts/Inter-OFL.txt`).

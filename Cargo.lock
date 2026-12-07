@@ -2740,6 +2740,7 @@ dependencies = [
  "dirs",
  "eframe",
  "globset",
+ "image",
  "lettre",
  "log",
  "rfd",

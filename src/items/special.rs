@@ -28,6 +28,9 @@ pub fn resolve_special(item: &Item, special: Special) -> Result<Vec<Source>> {
         Special::WifiKeys => crate::items::wifi::export_profiles(&dir)?,
         Special::ProductKeys => crate::items::productkeys::export(&dir)?,
         Special::BrowserPasswords => crate::items::credentials::export_browser_passwords(&dir)?,
+        Special::EnvVars => crate::items::sysinfo::export_env_vars(&dir)?,
+        Special::InstalledPrograms => crate::items::sysinfo::export_installed_programs(&dir)?,
+        Special::OutlookProfiles => crate::items::sysinfo::export_outlook_profiles(&dir)?,
     }
     let rel_base = dir.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     Ok(vec![Source {
