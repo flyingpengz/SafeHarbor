@@ -1,9 +1,10 @@
 //! The windowed SafeHarbor interface, built on egui/eframe.
 //!
-//! Clean-room: the look here — a teal "harbor" palette, a painted gradient banner, a three-tab
-//! layout and grouped tick-rows — is SafeHarbor's own design. No art, colour, text or layout is
-//! taken from any other program; the only thing borrowed is the idea of a backup tool with a
-//! tick-list of well-known locations, which is a feature, not an expression.
+//! Clean-room: the look here — a teal "harbor" palette, a painted gradient banner, a mode chooser
+//! and grouped tick-rows with hand-drawn category glyphs — is SafeHarbor's own design. No art,
+//! colour, text or layout is taken from any other program; the only things borrowed are features
+//! (a backup tool that asks whether you're backing up / restoring / transferring, over a tick-list
+//! of well-known locations), which are ideas, not expression.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -34,6 +35,7 @@ const BORDER: Color32 = Color32::from_rgb(0xC9, 0xD3, 0xD8);
 const SUBTITLE: Color32 = Color32::from_rgb(0xCB, 0xE4, 0xEC);
 const WARN_COL: Color32 = Color32::from_rgb(0xB5, 0x7A, 0x12);
 const ERR_COL: Color32 = Color32::from_rgb(0xC0, 0x3A, 0x3A);
+const GLYPH: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
 
 fn cat_color(c: Category) -> Color32 {
     match c {
@@ -48,7 +50,6 @@ fn cat_color(c: Category) -> Color32 {
     }
 }
 
-// Category display order for the Items tab.
 const CAT_ORDER: &[Category] = &[
     Category::PersonalFolders,
     Category::WebBrowsers,
@@ -71,7 +72,6 @@ struct Shared {
     finished: Mutex<Option<String>>,
 }
 
-/// A log sink that funnels live lines into the shared queue for the UI to drain each frame.
 struct GuiSink(Arc<Shared>);
 impl Sink for GuiSink {
     fn line(&mut self, entry: Entry<'_>) {
@@ -81,13 +81,29 @@ impl Sink for GuiSink {
     }
 }
 
-// ---- tabs and item rows -----------------------------------------------------------------------
+// ---- screens and state ------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
+enum Screen {
+    Home,
+    Backup,
+    Restore,
+    Transfer,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackupTab {
     Items,
     Options,
     Run,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Backup,
+    Restore,
+    Verify,
+    Transfer,
 }
 
 struct ItemRow {
@@ -98,21 +114,34 @@ struct ItemRow {
 }
 
 pub struct SafeHarborApp {
-    tab: Tab,
+    screen: Screen,
+    tab: BackupTab,
     rows: Vec<ItemRow>,
     job_name: String,
     dest: String,
     as_zip: bool,
     dated: bool,
     exclusions: String,
+    finish_sound: Option<PathBuf>,
+    play_on_finish: bool,
+
+    restore_zip: Option<PathBuf>,
+    restore_into: Option<PathBuf>,
+
+    profiles: Vec<String>,
+    from_user: String,
+    to_user: String,
+    to_is_path: bool,
+
     shared: Arc<Shared>,
     log_lines: Vec<(Level, String)>,
     status: String,
+    op: Option<Op>,
 }
 
 impl SafeHarborApp {
     fn new() -> Self {
-        let rows = items::catalog()
+        let rows: Vec<ItemRow> = items::catalog()
             .into_iter()
             .map(|i| ItemRow {
                 id: i.id,
@@ -121,25 +150,58 @@ impl SafeHarborApp {
                 checked: false,
             })
             .collect();
+
+        let profiles = crate::transfer::list_profiles();
+        let me = std::env::var("USERNAME").unwrap_or_default();
+        let from_user = if profiles.iter().any(|p| p.eq_ignore_ascii_case(&me)) {
+            me
+        } else {
+            profiles.first().cloned().unwrap_or_default()
+        };
+
         let mut app = SafeHarborApp {
-            tab: Tab::Items,
+            screen: Screen::Home,
+            tab: BackupTab::Items,
             rows,
             job_name: "My backup".to_string(),
             dest: String::new(),
             as_zip: false,
             dated: true,
             exclusions: "*.tmp\n**/node_modules/**".to_string(),
+            finish_sound: None,
+            play_on_finish: false,
+            restore_zip: None,
+            restore_into: None,
+            profiles,
+            from_user,
+            to_user: String::new(),
+            to_is_path: false,
             shared: Arc::new(Shared::default()),
             log_lines: Vec::new(),
             status: "Ready.".to_string(),
+            op: None,
         };
-        // Sensible first-run defaults so the empty state isn't bleak-empty.
-        for r in &mut app.rows {
-            if matches!(r.id, "documents" | "desktop" | "pictures") {
+        app.auto_select_present();
+        app
+    }
+
+    /// Tick every ordinary item whose location actually exists on this machine. Passwords & keys
+    /// are left for the user to opt into — they're sensitive, and resolving them does real work.
+    fn auto_select_present(&mut self) {
+        let mut found = 0;
+        for r in &mut self.rows {
+            if r.category == Category::Credentials {
+                continue;
+            }
+            let present = items::resolve(r.id, "")
+                .map(|sources| sources.iter().any(|s| s.path.exists()))
+                .unwrap_or(false);
+            if present {
                 r.checked = true;
+                found += 1;
             }
         }
-        app
+        self.status = format!("Found {found} thing(s) on this PC and ticked them. Add passwords & keys yourself if you want them.");
     }
 
     fn is_running(&self) -> bool {
@@ -172,8 +234,7 @@ impl SafeHarborApp {
         job
     }
 
-    /// Spawn a worker that runs `op` with a fresh RunLog wired to the shared queue.
-    fn spawn<F>(&mut self, ctx: &egui::Context, job_name: String, op: F)
+    fn spawn<F>(&mut self, ctx: &egui::Context, op: Op, job_name: String, work: F)
     where
         F: FnOnce(&RunLog, &Arc<Shared>) -> anyhow::Result<String> + Send + 'static,
     {
@@ -185,12 +246,13 @@ impl SafeHarborApp {
         self.shared = shared.clone();
         self.log_lines.clear();
         self.status = "Working…".to_string();
+        self.op = Some(op);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let run = || -> anyhow::Result<String> {
                 let sink = Box::new(GuiSink(shared.clone()));
                 let log = RunLog::start(&job_name, sink)?;
-                op(&log, &shared)
+                work(&log, &shared)
             };
             let summary = match run() {
                 Ok(s) => s,
@@ -205,12 +267,12 @@ impl SafeHarborApp {
     fn start_backup(&mut self, ctx: &egui::Context) {
         if self.dest.trim().is_empty() {
             self.status = "Pick a destination on the Options tab first.".to_string();
-            self.tab = Tab::Options;
+            self.tab = BackupTab::Options;
             return;
         }
         let job = self.build_job();
         let name = job.name.clone();
-        self.spawn(ctx, name, move |log, shared| {
+        self.spawn(ctx, Op::Backup, name, move |log, shared| {
             let s = shared.clone();
             let mut progress = move |_p: &Path, done: u64, total: u64, _bd: u64, _bt: u64| {
                 s.files_done.store(done, Relaxed);
@@ -227,21 +289,28 @@ impl SafeHarborApp {
         });
     }
 
-    fn start_restore(&mut self, ctx: &egui::Context, zip: PathBuf, into: PathBuf) {
+    fn start_restore(&mut self, ctx: &egui::Context) {
+        let (Some(zip), Some(into)) = (self.restore_zip.clone(), self.restore_into.clone()) else {
+            self.status = "Choose a backup zip and a folder to restore into.".to_string();
+            return;
+        };
         let on_conflict = self.build_job().on_conflict;
-        self.spawn(ctx, "restore".to_string(), move |log, _shared| {
+        self.spawn(ctx, Op::Restore, "restore".to_string(), move |log, _s| {
             let n = engine::restore::restore_zip(&zip, &into, on_conflict, log)?;
             Ok(format!("Restore complete — {n} file(s) written to {}.", into.display()))
         });
     }
 
-    fn start_verify(&mut self, ctx: &egui::Context, zip: PathBuf) {
-        self.spawn(ctx, "verify".to_string(), move |log, _shared| {
+    fn start_verify(&mut self, ctx: &egui::Context) {
+        let Some(zip) = self.restore_zip.clone() else {
+            self.status = "Choose a backup zip to verify.".to_string();
+            return;
+        };
+        self.spawn(ctx, Op::Verify, "verify".to_string(), move |log, _s| {
             let r = engine::verify::verify_zip(&zip, log)?;
             if r.missing_manifest {
-                return Ok("This zip has no SafeHarbor manifest, so it can't be verified.".to_string());
-            }
-            if r.mismatched.is_empty() {
+                Ok("This zip has no SafeHarbor manifest, so it can't be verified.".to_string())
+            } else if r.mismatched.is_empty() {
                 Ok(format!("Verify OK — all {} file(s) match their checksums.", r.ok))
             } else {
                 Ok(format!(
@@ -253,16 +322,41 @@ impl SafeHarborApp {
         });
     }
 
-    /// Pull finished state and any queued log lines into the UI once per frame.
+    fn start_transfer(&mut self, ctx: &egui::Context) {
+        if self.from_user.trim().is_empty() || self.to_user.trim().is_empty() {
+            self.status = "Pick who to copy from and where to copy to.".to_string();
+            return;
+        }
+        if self.checked_count() == 0 {
+            self.status = "Tick at least one thing to transfer.".to_string();
+            return;
+        }
+        let job = self.build_job();
+        let from = self.from_user.trim().to_string();
+        let to = self.to_user.trim().to_string();
+        let is_path = self.to_is_path;
+        self.spawn(ctx, Op::Transfer, "transfer".to_string(), move |log, _s| {
+            let n = crate::transfer::run_transfer(&job, &from, &to, is_path, log)?;
+            Ok(format!("Transfer complete — {n} file(s) copied to {to}."))
+        });
+    }
+
     fn pump(&mut self) {
         if let Ok(mut q) = self.shared.queue.lock() {
             if !q.is_empty() {
                 self.log_lines.append(&mut q);
             }
         }
-        if let Ok(mut f) = self.shared.finished.lock() {
-            if let Some(summary) = f.take() {
-                self.status = summary;
+        let finished = self.shared.finished.lock().ok().and_then(|mut f| f.take());
+        if let Some(summary) = finished {
+            let was_backup = self.op == Some(Op::Backup);
+            let ok = !summary.starts_with("Failed");
+            self.status = summary;
+            self.op = None;
+            if was_backup && ok && self.play_on_finish {
+                if let Some(sound) = self.finish_sound.clone() {
+                    play_sound(&sound);
+                }
             }
         }
     }
@@ -281,9 +375,10 @@ fn paint_gradient(painter: &egui::Painter, rect: Rect, top: Color32, bot: Color3
     painter.add(mesh);
 }
 
-/// A small "harbor mark": three stacked chevrons suggesting layered, safely-stored copies.
 fn paint_logo(painter: &egui::Painter, center: Pos2) {
-    for (i, w) in [(0.0, 15.0), (1.0, 11.0), (2.0, 7.0)].iter().map(|&(i, w)| (i, w)) {
+    for i in 0..3 {
+        let i = i as f32;
+        let w = 15.0 - i * 4.0;
         let y = center.y - 9.0 + i * 9.0;
         let s = Stroke::new(2.4, Color32::from_rgb(0x8F, 0xE3, 0xD8));
         painter.line_segment([Pos2::new(center.x - w, y + 4.0), Pos2::new(center.x, y)], s);
@@ -291,42 +386,104 @@ fn paint_logo(painter: &egui::Painter, center: Pos2) {
     }
 }
 
-/// One tick-row: coloured category chip, label, and a right-aligned check box, with a hover /
-/// selected background. Returns true if the row was clicked this frame.
-fn item_row(ui: &mut egui::Ui, checked: &mut bool, accent: Color32, label: &str) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), Sense::click());
-    let painter = ui.painter();
-    if *checked {
-        painter.rect_filled(rect, CornerRadius::same(6), ROW_SEL);
-    } else if resp.hovered() {
-        painter.rect_filled(rect, CornerRadius::same(6), ROW_HOVER);
+/// Draw a simple line-art glyph for a category inside the coloured chip rect `c`.
+fn paint_glyph(p: &egui::Painter, c: Rect, cat: Category) {
+    let s = Stroke::new(1.5, GLYPH);
+    let cen = c.center();
+    let seg = |a: Pos2, b: Pos2| p.line_segment([a, b], s);
+    match cat {
+        Category::PersonalFolders | Category::Public => {
+            // folder
+            let body = Rect::from_min_max(c.min + egui::vec2(3.0, 6.0), c.max - egui::vec2(3.0, 3.5));
+            p.rect_stroke(body, CornerRadius::same(2), s, StrokeKind::Inside);
+            seg(c.min + egui::vec2(3.0, 6.0), c.min + egui::vec2(6.0, 4.0));
+            seg(c.min + egui::vec2(6.0, 4.0), c.min + egui::vec2(9.0, 6.0));
+        }
+        Category::WebBrowsers => {
+            // globe
+            let r = c.width() * 0.30;
+            p.circle_stroke(cen, r, s);
+            seg(Pos2::new(cen.x - r, cen.y), Pos2::new(cen.x + r, cen.y));
+            seg(Pos2::new(cen.x, cen.y - r), Pos2::new(cen.x, cen.y + r));
+        }
+        Category::Mail => {
+            // envelope
+            let body = Rect::from_min_max(c.min + egui::vec2(3.0, 5.0), c.max - egui::vec2(3.0, 5.0));
+            p.rect_stroke(body, CornerRadius::same(1), s, StrokeKind::Inside);
+            seg(body.left_top(), body.center_top() + egui::vec2(0.0, 2.5));
+            seg(body.right_top(), body.center_top() + egui::vec2(0.0, 2.5));
+        }
+        Category::Cloud => {
+            // cloud (three puffs on a flat base)
+            p.circle_filled(cen + egui::vec2(-3.0, 0.5), 3.0, GLYPH);
+            p.circle_filled(cen + egui::vec2(0.5, -1.5), 4.0, GLYPH);
+            p.circle_filled(cen + egui::vec2(3.5, 0.5), 3.0, GLYPH);
+            p.rect_filled(
+                Rect::from_min_max(cen + egui::vec2(-5.5, 0.5), cen + egui::vec2(6.0, 3.5)),
+                CornerRadius::same(1),
+                GLYPH,
+            );
+        }
+        Category::Office => {
+            // document with lines
+            let body = Rect::from_min_max(c.min + egui::vec2(4.5, 3.5), c.max - egui::vec2(4.5, 3.0));
+            p.rect_stroke(body, CornerRadius::same(1), s, StrokeKind::Inside);
+            for k in 0..3 {
+                let y = body.top() + 3.0 + k as f32 * 3.0;
+                seg(Pos2::new(body.left() + 2.0, y), Pos2::new(body.right() - 2.0, y));
+            }
+        }
+        Category::Credentials => {
+            // key
+            let bow = cen + egui::vec2(-2.5, -2.5);
+            p.circle_stroke(bow, 3.0, s);
+            seg(bow + egui::vec2(2.0, 2.0), c.max - egui::vec2(3.5, 3.5));
+            seg(c.max - egui::vec2(5.0, 3.5), c.max - egui::vec2(5.0, 1.5));
+            seg(c.max - egui::vec2(3.5, 3.5), c.max - egui::vec2(3.5, 1.8));
+        }
+        Category::Misc => {
+            // four dots
+            for (dx, dy) in [(-2.5, -2.5), (2.5, -2.5), (-2.5, 2.5), (2.5, 2.5)] {
+                p.circle_filled(cen + egui::vec2(dx, dy), 1.4, GLYPH);
+            }
+        }
     }
+}
 
-    // category chip
-    let chip = Rect::from_center_size(Pos2::new(rect.left() + 18.0, rect.center().y), egui::vec2(16.0, 16.0));
-    painter.rect_filled(chip, CornerRadius::same(4), accent);
+fn checkbox_mark(p: &egui::Painter, rect: Rect, checked: bool) {
+    if checked {
+        p.rect_filled(rect, CornerRadius::same(4), ACCENT);
+        let c = rect.center();
+        let s = Stroke::new(2.0, Color32::WHITE);
+        p.line_segment([c + egui::vec2(-4.0, 0.0), c + egui::vec2(-1.0, 3.0)], s);
+        p.line_segment([c + egui::vec2(-1.0, 3.0), c + egui::vec2(4.0, -3.5)], s);
+    } else {
+        p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.4, BORDER), StrokeKind::Inside);
+    }
+}
 
-    // label
-    painter.text(
-        Pos2::new(rect.left() + 34.0, rect.center().y),
+/// One tick-row: a coloured category chip with a glyph, a label, and a check box, with hover /
+/// selected highlighting. Returns true if clicked this frame.
+fn item_row(ui: &mut egui::Ui, checked: &mut bool, accent: Color32, cat: Category, label: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::click());
+    let p = ui.painter();
+    if *checked {
+        p.rect_filled(rect, CornerRadius::same(6), ROW_SEL);
+    } else if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(6), ROW_HOVER);
+    }
+    let chip = Rect::from_center_size(Pos2::new(rect.left() + 17.0, rect.center().y), egui::vec2(18.0, 18.0));
+    p.rect_filled(chip, CornerRadius::same(4), accent);
+    paint_glyph(p, chip, cat);
+    p.text(
+        Pos2::new(rect.left() + 36.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         FontId::proportional(14.0),
         TEXT,
     );
-
-    // check box on the right
-    let box_rect = Rect::from_center_size(Pos2::new(rect.right() - 16.0, rect.center().y), egui::vec2(16.0, 16.0));
-    if *checked {
-        painter.rect_filled(box_rect, CornerRadius::same(4), ACCENT);
-        let c = box_rect.center();
-        let s = Stroke::new(2.0, Color32::WHITE);
-        painter.line_segment([c + egui::vec2(-4.0, 0.0), c + egui::vec2(-1.0, 3.0)], s);
-        painter.line_segment([c + egui::vec2(-1.0, 3.0), c + egui::vec2(4.0, -3.5)], s);
-    } else {
-        painter.rect_stroke(box_rect, CornerRadius::same(4), Stroke::new(1.4, BORDER), StrokeKind::Inside);
-    }
-
+    let box_rect = Rect::from_center_size(Pos2::new(rect.right() - 15.0, rect.center().y), egui::vec2(16.0, 16.0));
+    checkbox_mark(p, box_rect, *checked);
     if resp.clicked() {
         *checked = !*checked;
         true
@@ -339,7 +496,7 @@ fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Respons
     let btn = egui::Button::new(egui::RichText::new(text).color(Color32::WHITE).size(14.0).strong())
         .fill(if enabled { ACCENT } else { Color32::from_rgb(0xA7, 0xC9, 0xC4) })
         .corner_radius(CornerRadius::same(7))
-        .min_size(egui::vec2(120.0, 36.0));
+        .min_size(egui::vec2(120.0, 34.0));
     ui.add_enabled(enabled, btn)
 }
 
@@ -348,8 +505,31 @@ fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
         .fill(PANEL)
         .stroke(Stroke::new(1.2, ACCENT))
         .corner_radius(CornerRadius::same(7))
-        .min_size(egui::vec2(120.0, 36.0));
+        .min_size(egui::vec2(96.0, 32.0));
     ui.add(btn)
+}
+
+fn styled_check(ui: &mut egui::Ui, value: &mut bool, label: &str) {
+    ui.horizontal(|ui| {
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::click());
+        checkbox_mark(ui.painter(), rect, *value);
+        if resp.clicked() {
+            *value = !*value;
+        }
+        ui.add_space(4.0);
+        if ui.label(egui::RichText::new(label).size(13.5).color(TEXT)).clicked() {
+            *value = !*value;
+        }
+    });
+    ui.add_space(4.0);
+}
+
+fn card_frame() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(12))
 }
 
 // ---- the app ----------------------------------------------------------------------------------
@@ -359,59 +539,84 @@ impl eframe::App for SafeHarborApp {
         self.pump();
         let ctx = ui.ctx().clone();
 
-        // Header banner
         egui::Panel::top("header")
             .resizable(false)
-            .exact_size(76.0)
+            .exact_size(72.0)
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 let rect = ui.max_rect();
                 paint_gradient(ui.painter(), rect, HEADER_TOP, HEADER_BOT);
-                paint_logo(ui.painter(), Pos2::new(rect.left() + 38.0, rect.center().y));
+                paint_logo(ui.painter(), Pos2::new(rect.left() + 36.0, rect.center().y));
                 let p = ui.painter();
                 p.text(
-                    Pos2::new(rect.left() + 70.0, rect.center().y - 10.0),
+                    Pos2::new(rect.left() + 66.0, rect.center().y - 9.0),
                     Align2::LEFT_CENTER,
                     "SafeHarbor",
-                    FontId::proportional(26.0),
+                    FontId::proportional(24.0),
                     Color32::WHITE,
                 );
                 p.text(
-                    Pos2::new(rect.left() + 72.0, rect.center().y + 14.0),
+                    Pos2::new(rect.left() + 68.0, rect.center().y + 13.0),
                     Align2::LEFT_CENTER,
                     "Back up what matters. Put it back when it counts.",
-                    FontId::proportional(13.0),
+                    FontId::proportional(12.5),
                     SUBTITLE,
                 );
             });
 
-        // Tab strip
-        egui::Panel::top("tabs")
-            .resizable(false)
-            .frame(egui::Frame::NONE.fill(PANEL).inner_margin(Margin::symmetric(14, 8)))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for (tab, name) in [(Tab::Items, "Items"), (Tab::Options, "Options"), (Tab::Run, "Run")] {
-                        let selected = self.tab == tab;
-                        let text = egui::RichText::new(name)
-                            .size(15.0)
-                            .color(if selected { ACCENT_HOVER } else { MUTED })
-                            .strong();
-                        let btn = egui::Button::new(text)
-                            .fill(if selected { ROW_SEL } else { PANEL })
-                            .corner_radius(CornerRadius::same(7))
-                            .min_size(egui::vec2(96.0, 32.0));
-                        if ui.add(btn).clicked() {
-                            self.tab = tab;
+        // Sub-navigation strip (not on the Home chooser).
+        if self.screen != Screen::Home {
+            egui::Panel::top("subnav")
+                .resizable(false)
+                .frame(egui::Frame::NONE.fill(PANEL).inner_margin(Margin::symmetric(14, 7)))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("‹ Home").size(13.5).color(MUTED))
+                                    .fill(PANEL)
+                                    .corner_radius(CornerRadius::same(7)),
+                            )
+                            .clicked()
+                        {
+                            self.screen = Screen::Home;
                         }
-                    }
+                        ui.add_space(6.0);
+                        match self.screen {
+                            Screen::Backup => {
+                                for (tab, name) in
+                                    [(BackupTab::Items, "Items"), (BackupTab::Options, "Options"), (BackupTab::Run, "Run")]
+                                {
+                                    let selected = self.tab == tab;
+                                    let b = egui::Button::new(
+                                        egui::RichText::new(name)
+                                            .size(14.5)
+                                            .color(if selected { ACCENT_HOVER } else { MUTED })
+                                            .strong(),
+                                    )
+                                    .fill(if selected { ROW_SEL } else { PANEL })
+                                    .corner_radius(CornerRadius::same(7))
+                                    .min_size(egui::vec2(84.0, 30.0));
+                                    if ui.add(b).clicked() {
+                                        self.tab = tab;
+                                    }
+                                }
+                            }
+                            Screen::Restore => {
+                                ui.label(egui::RichText::new("Restore a backup").size(15.0).strong().color(TEXT));
+                            }
+                            Screen::Transfer => {
+                                ui.label(egui::RichText::new("Transfer to another user").size(15.0).strong().color(TEXT));
+                            }
+                            Screen::Home => {}
+                        }
+                    });
                 });
-            });
+        }
 
-        // Status bar
         egui::Panel::bottom("status")
             .resizable(false)
-            .frame(egui::Frame::NONE.fill(PANEL).inner_margin(Margin::symmetric(14, 8)))
+            .frame(egui::Frame::NONE.fill(PANEL).inner_margin(Margin::symmetric(14, 7)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let dot = if self.is_running() { WARN_COL } else { ACCENT };
@@ -423,10 +628,15 @@ impl eframe::App for SafeHarborApp {
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(BG).inner_margin(Margin::same(16)))
-            .show(ui, |ui| match self.tab {
-                Tab::Items => self.items_tab(ui),
-                Tab::Options => self.options_tab(ui),
-                Tab::Run => self.run_tab(ui, &ctx),
+            .show(ui, |ui| match self.screen {
+                Screen::Home => self.home_screen(ui),
+                Screen::Backup => match self.tab {
+                    BackupTab::Items => self.items_tab(ui),
+                    BackupTab::Options => self.options_tab(ui),
+                    BackupTab::Run => self.run_tab(ui, &ctx),
+                },
+                Screen::Restore => self.restore_screen(ui, &ctx),
+                Screen::Transfer => self.transfer_screen(ui, &ctx),
             });
 
         if self.is_running() {
@@ -436,15 +646,75 @@ impl eframe::App for SafeHarborApp {
 }
 
 impl SafeHarborApp {
+    fn home_screen(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new("What would you like to do?").size(18.0).strong().color(TEXT));
+        ui.add_space(14.0);
+
+        let choices = [
+            (Screen::Backup, Category::PersonalFolders, "Back up", "Copy your files somewhere safe."),
+            (Screen::Restore, Category::Cloud, "Restore", "Put a backup back where it belongs."),
+            (Screen::Transfer, Category::Public, "Transfer", "Move one user's data to another."),
+        ];
+        let gap = 14.0;
+        let w = (ui.available_width() - gap * (choices.len() as f32 - 1.0)) / choices.len() as f32;
+        ui.horizontal(|ui| {
+            for (i, (screen, icon_cat, title, sub)) in choices.into_iter().enumerate() {
+                if i > 0 {
+                    ui.add_space(gap);
+                }
+                if self.choice_card(ui, w, icon_cat, title, sub) {
+                    self.screen = screen;
+                }
+            }
+        });
+    }
+
+    fn choice_card(&self, ui: &mut egui::Ui, w: f32, icon_cat: Category, title: &str, sub: &str) -> bool {
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 168.0), Sense::click());
+        let p = ui.painter();
+        let (fill, border) = if resp.hovered() {
+            (ROW_SEL, ACCENT)
+        } else {
+            (CARD, BORDER)
+        };
+        p.rect_filled(rect, CornerRadius::same(12), fill);
+        p.rect_stroke(rect, CornerRadius::same(12), Stroke::new(1.0, border), StrokeKind::Inside);
+        let chip = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 48.0), egui::vec2(48.0, 48.0));
+        p.rect_filled(chip, CornerRadius::same(12), cat_color(icon_cat));
+        // scale the glyph up for the big chip by drawing into an inset
+        paint_glyph(p, chip.shrink(13.0), icon_cat);
+        p.text(
+            Pos2::new(rect.center().x, rect.top() + 96.0),
+            Align2::CENTER_CENTER,
+            title,
+            FontId::proportional(17.0),
+            TEXT,
+        );
+        p.text(
+            Pos2::new(rect.center().x, rect.top() + 122.0),
+            Align2::CENTER_CENTER,
+            sub,
+            FontId::proportional(12.5),
+            MUTED,
+        );
+        resp.clicked()
+    }
+
     fn items_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("Tick what you want backed up")
-                    .size(16.0)
-                    .strong()
-                    .color(TEXT),
-            );
+            ui.label(egui::RichText::new("Tick what you want backed up").size(16.0).strong().color(TEXT));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ghost_button(ui, "None").clicked() {
+                    for r in &mut self.rows {
+                        r.checked = false;
+                    }
+                }
+                if ghost_button(ui, "All").clicked() {
+                    for r in &mut self.rows {
+                        r.checked = true;
+                    }
+                }
                 ui.label(egui::RichText::new(format!("{} selected", self.checked_count())).color(MUTED));
             });
         });
@@ -452,16 +722,11 @@ impl SafeHarborApp {
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for &cat in CAT_ORDER {
-                let any = self.rows.iter().any(|r| r.category == cat);
-                if !any {
+                if !self.rows.iter().any(|r| r.category == cat) {
                     continue;
                 }
-                egui::Frame::NONE
-                    .fill(CARD)
-                    .stroke(Stroke::new(1.0, BORDER))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(12))
-                    .outer_margin(Margin { top: 0, bottom: 10, left: 0, right: 0 })
+                card_frame()
+                    .outer_margin(Margin { top: 0, bottom: 8, left: 0, right: 0 })
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
@@ -480,10 +745,10 @@ impl SafeHarborApp {
                                 );
                             }
                         });
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                         let color = cat_color(cat);
                         for row in self.rows.iter_mut().filter(|r| r.category == cat) {
-                            item_row(ui, &mut row.checked, color, row.label);
+                            item_row(ui, &mut row.checked, color, cat, row.label);
                         }
                     });
             }
@@ -491,16 +756,12 @@ impl SafeHarborApp {
     }
 
     fn options_tab(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::NONE
-            .fill(CARD)
-            .stroke(Stroke::new(1.0, BORDER))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::same(16))
-            .show(ui, |ui| {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            card_frame().show(ui, |ui| {
                 ui.label(egui::RichText::new("Backup name").size(13.0).strong().color(TEXT));
                 ui.add_space(4.0);
                 ui.add(egui::TextEdit::singleline(&mut self.job_name).desired_width(f32::INFINITY));
-                ui.add_space(14.0);
+                ui.add_space(12.0);
 
                 ui.label(egui::RichText::new("Where it goes").size(13.0).strong().color(TEXT));
                 ui.add_space(4.0);
@@ -516,20 +777,54 @@ impl SafeHarborApp {
                         }
                     }
                 });
-                ui.add_space(14.0);
+                ui.add_space(12.0);
 
                 ui.label(egui::RichText::new("How it's stored").size(13.0).strong().color(TEXT));
                 ui.add_space(6.0);
                 styled_check(ui, &mut self.as_zip, "Pack into a single .zip (carries a checksum for every file)");
                 styled_check(ui, &mut self.dated, "Make a fresh dated backup each run");
-                ui.add_space(14.0);
+                ui.add_space(12.0);
 
                 ui.label(egui::RichText::new("Skip files matching").size(13.0).strong().color(TEXT));
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new("one glob per line, e.g. *.tmp or **/node_modules/**").size(11.5).color(MUTED));
                 ui.add_space(4.0);
-                ui.add(egui::TextEdit::multiline(&mut self.exclusions).desired_rows(4).desired_width(f32::INFINITY));
+                ui.add(egui::TextEdit::multiline(&mut self.exclusions).desired_rows(3).desired_width(f32::INFINITY));
             });
+
+            ui.add_space(10.0);
+            card_frame().show(ui, |ui| {
+                ui.label(egui::RichText::new("Finish sound").size(13.0).strong().color(TEXT));
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("Play a .wav when a backup finishes — pick any you like.")
+                        .size(11.5)
+                        .color(MUTED),
+                );
+                ui.add_space(6.0);
+                styled_check(ui, &mut self.play_on_finish, "Play a sound when a backup finishes");
+                ui.horizontal(|ui| {
+                    let label = self
+                        .finish_sound
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "(no sound chosen)".to_string());
+                    if ghost_button(ui, "Choose…").clicked() {
+                        if let Some(f) = rfd::FileDialog::new().add_filter("Wave sound", &["wav"]).pick_file() {
+                            self.finish_sound = Some(f);
+                            self.play_on_finish = true;
+                        }
+                    }
+                    if ghost_button(ui, "Test").clicked() {
+                        if let Some(s) = &self.finish_sound {
+                            play_sound(s);
+                        }
+                    }
+                    ui.label(egui::RichText::new(label).size(13.0).color(MUTED));
+                });
+            });
+        });
     }
 
     fn run_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -538,25 +833,105 @@ impl SafeHarborApp {
             if primary_button(ui, "Back up now", !running).clicked() {
                 self.start_backup(ctx);
             }
-            if ghost_button(ui, "Restore…").clicked() && !running {
-                if let Some(zip) = rfd::FileDialog::new().add_filter("SafeHarbor zip", &["zip"]).pick_file() {
-                    if let Some(into) = rfd::FileDialog::new().set_title("Restore into which folder?").pick_folder() {
-                        self.start_restore(ctx, zip, into);
+            ui.label(
+                egui::RichText::new(format!("{} item(s) ticked → {}", self.checked_count(),
+                    if self.dest.trim().is_empty() { "no destination yet".to_string() } else { self.dest.trim().to_string() }))
+                    .size(13.0)
+                    .color(MUTED),
+            );
+        });
+        ui.add_space(10.0);
+        self.progress_and_log(ui, running);
+    }
+
+    fn restore_screen(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let running = self.is_running();
+        card_frame().show(ui, |ui| {
+            ui.label(egui::RichText::new("Backup to restore").size(13.0).strong().color(TEXT));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let z = self.restore_zip.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "(choose a .zip)".to_string());
+                if ghost_button(ui, "Choose zip…").clicked() {
+                    if let Some(f) = rfd::FileDialog::new().add_filter("SafeHarbor zip", &["zip"]).pick_file() {
+                        self.restore_zip = Some(f);
                     }
                 }
-            }
-            if ghost_button(ui, "Verify…").clicked() && !running {
-                if let Some(zip) = rfd::FileDialog::new().add_filter("SafeHarbor zip", &["zip"]).pick_file() {
-                    self.start_verify(ctx, zip);
+                ui.label(egui::RichText::new(z).size(13.0).color(MUTED));
+            });
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new("Restore into").size(13.0).strong().color(TEXT));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let d = self.restore_into.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "(choose a folder)".to_string());
+                if ghost_button(ui, "Browse…").clicked() {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        self.restore_into = Some(dir);
+                    }
                 }
+                ui.label(egui::RichText::new(d).size(13.0).color(MUTED));
+            });
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if primary_button(ui, "Restore", !running).clicked() {
+                    self.start_restore(ctx);
+                }
+                if ghost_button(ui, "Verify only").clicked() && !running {
+                    self.start_verify(ctx);
+                }
+            });
+        });
+        ui.add_space(10.0);
+        self.progress_and_log(ui, running);
+    }
+
+    fn transfer_screen(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let running = self.is_running();
+        card_frame().show(ui, |ui| {
+            ui.label(egui::RichText::new("From this user").size(13.0).strong().color(TEXT));
+            ui.add_space(4.0);
+            let profiles = self.profiles.clone();
+            egui::ComboBox::from_id_salt("from_user")
+                .selected_text(if self.from_user.is_empty() { "(choose)".to_string() } else { self.from_user.clone() })
+                .show_ui(ui, |ui| {
+                    for prof in &profiles {
+                        ui.selectable_value(&mut self.from_user, prof.clone(), prof);
+                    }
+                });
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new("To").size(13.0).strong().color(TEXT));
+            ui.add_space(4.0);
+            styled_check(ui, &mut self.to_is_path, "Copy to a folder instead of another user account");
+            ui.horizontal(|ui| {
+                if self.to_is_path {
+                    ui.add(egui::TextEdit::singleline(&mut self.to_user).hint_text("e.g. D:\\NewPC").desired_width(ui.available_width() - 110.0));
+                    if ghost_button(ui, "Browse…").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            self.to_user = dir.display().to_string();
+                        }
+                    }
+                } else {
+                    ui.add(egui::TextEdit::singleline(&mut self.to_user).hint_text("target user name").desired_width(220.0));
+                }
+            });
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new(format!("Transfers the {} item(s) ticked on the Back up tab.", self.checked_count()))
+                    .size(12.5)
+                    .color(MUTED),
+            );
+            ui.add_space(10.0);
+            if primary_button(ui, "Transfer", !running).clicked() {
+                self.start_transfer(ctx);
             }
         });
-        ui.add_space(12.0);
+        ui.add_space(10.0);
+        self.progress_and_log(ui, running);
+    }
 
-        // progress
+    fn progress_and_log(&mut self, ui: &mut egui::Ui, running: bool) {
         let done = self.shared.files_done.load(Relaxed);
         let total = self.shared.files_total.load(Relaxed);
-        let frac = if total > 0 { done as f32 / total as f32 } else if running { 0.0 } else { 0.0 };
+        let frac = if total > 0 { done as f32 / total as f32 } else { 0.0 };
         let bar = egui::ProgressBar::new(frac)
             .corner_radius(CornerRadius::same(6))
             .fill(ACCENT)
@@ -566,9 +941,8 @@ impl SafeHarborApp {
                 egui::RichText::new(if running { "working…" } else { "idle" }).color(TEXT).size(12.0)
             });
         ui.add(bar);
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
-        // live log
         egui::Frame::NONE
             .fill(Color32::from_rgb(0x12, 0x1A, 0x1F))
             .corner_radius(CornerRadius::same(10))
@@ -579,7 +953,12 @@ impl SafeHarborApp {
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         if self.log_lines.is_empty() {
-                            ui.label(egui::RichText::new("The log will appear here when a job runs.").color(Color32::from_rgb(0x6A, 0x7A, 0x82)).monospace().size(12.0));
+                            ui.label(
+                                egui::RichText::new("The log will appear here when something runs.")
+                                    .color(Color32::from_rgb(0x6A, 0x7A, 0x82))
+                                    .monospace()
+                                    .size(12.0),
+                            );
                         }
                         for (lvl, msg) in &self.log_lines {
                             let col = match lvl {
@@ -594,29 +973,25 @@ impl SafeHarborApp {
     }
 }
 
-fn styled_check(ui: &mut egui::Ui, value: &mut bool, label: &str) {
-    ui.horizontal(|ui| {
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::click());
-        let painter = ui.painter();
-        if *value {
-            painter.rect_filled(rect, CornerRadius::same(4), ACCENT);
-            let c = rect.center();
-            let s = Stroke::new(2.0, Color32::WHITE);
-            painter.line_segment([c + egui::vec2(-4.0, 0.0), c + egui::vec2(-1.0, 3.0)], s);
-            painter.line_segment([c + egui::vec2(-1.0, 3.0), c + egui::vec2(4.0, -3.5)], s);
-        } else {
-            painter.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.4, BORDER), StrokeKind::Inside);
-        }
-        if resp.clicked() {
-            *value = !*value;
-        }
-        ui.add_space(4.0);
-        if ui.label(egui::RichText::new(label).size(13.5).color(TEXT)).clicked() {
-            *value = !*value;
-        }
-    });
-    ui.add_space(4.0);
+// ---- finish sound -----------------------------------------------------------------------------
+
+#[cfg(windows)]
+fn play_sound(path: &Path) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = PlaySoundW(PCWSTR(wide.as_ptr()), None, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+    }
 }
+
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+
+#[cfg(not(windows))]
+fn play_sound(_path: &Path) {}
+
+// ---- launch -----------------------------------------------------------------------------------
 
 /// Launch the window. Returns when the user closes it.
 pub fn run() -> anyhow::Result<()> {
@@ -640,7 +1015,6 @@ pub fn run() -> anyhow::Result<()> {
 }
 
 fn install_theme(ctx: &egui::Context) {
-    // Apply to both the light and dark base styles so the look is the same whatever the OS theme.
     ctx.all_styles_mut(|style| {
         let mut v = egui::Visuals::light();
         v.panel_fill = BG;
