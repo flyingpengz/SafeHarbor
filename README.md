@@ -24,7 +24,7 @@ Your settings and logs live in `%APPDATA%\SafeHarbor`.
 
 ## Using it
 
-Double-click `safeharbor.exe` for the window. (The window's still being built — for now it points you at the command line.)
+Double-click `safeharbor.exe` for the window: an Items tab with tick-boxes for everything it knows about, an Options tab for where the backup goes and what to skip, and a Run tab with a live log and progress bar.
 
 If you like the command line:
 

@@ -1,20 +1,10 @@
-//! The windowed app. On Windows this opens the native SafeHarbor window; elsewhere it prints
-//! a pointer to the CLI.
+//! The windowed app. SafeHarbor's interface is built with egui/eframe (see `gui`).
 
 use anyhow::Result;
 
-#[cfg(windows)]
-mod win32;
+mod gui;
 
-/// Launch the GUI. Returns when the user closes it.
+/// Launch the GUI. Returns when the user closes the window.
 pub fn run() -> Result<()> {
-    #[cfg(windows)]
-    {
-        win32::run_app()
-    }
-    #[cfg(not(windows))]
-    {
-        println!("SafeHarbor {} — the window is Windows-only; use `safeharbor --help`.", env!("CARGO_PKG_VERSION"));
-        Ok(())
-    }
+    gui::run()
 }
