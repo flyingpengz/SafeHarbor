@@ -7,6 +7,7 @@
 //! and user profile, and copies a tick-list of well-known locations), which are ideas, not
 //! expression.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -162,13 +163,6 @@ struct ProfilePick {
     checked: bool,
 }
 
-/// One resolved line for the "Selected items" review (step ③).
-struct ReviewLine {
-    profile: String,
-    label: String,
-    exists: bool,
-}
-
 pub struct SafeHarborApp {
     screen: Screen,
     step: Step,
@@ -207,6 +201,13 @@ pub struct SafeHarborApp {
     from_user: String,
     to_user: String,
     to_is_path: bool,
+
+    // Cached resolution so we don't hit the disk every frame. `scan` maps a profile name to a map
+    // of item id -> (resolved path, exists); it's rebuilt only when `scan_sig` changes (drive,
+    // ticked profiles or manual overrides). `free_cache` caches the destination's free space.
+    scan: HashMap<String, HashMap<&'static str, (String, bool)>>,
+    scan_sig: String,
+    free_cache: Option<(String, Option<u64>)>,
 
     shared: Arc<Shared>,
     log_lines: Vec<(Level, String)>,
@@ -286,6 +287,9 @@ impl SafeHarborApp {
             from_user: String::new(),
             to_user: String::new(),
             to_is_path: false,
+            scan: HashMap::new(),
+            scan_sig: String::new(),
+            free_cache: None,
             shared: Arc::new(Shared::default()),
             log_lines: Vec::new(),
             status: "Ready.".to_string(),
@@ -409,14 +413,78 @@ impl SafeHarborApp {
         self.reroot_override(row.id, profile_root)
     }
 
-    /// The profile root used to show resolved paths on the item cards: the first ticked profile,
-    /// else the current user.
-    fn display_root(&self) -> PathBuf {
-        if let Some(p) = self.checked_profiles().first() {
-            self.profile_root(&p.name)
-        } else {
-            std::env::var("USERPROFILE").map(PathBuf::from).unwrap_or_default()
+    /// Name of the profile whose paths the item cards show.
+    fn display_profile_name(&self) -> String {
+        self.checked_profiles()
+            .first()
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| std::env::var("USERNAME").unwrap_or_default())
+    }
+
+    /// The profiles the scan needs to cover: every ticked one, plus the display profile.
+    fn scan_profiles(&self) -> Vec<String> {
+        let mut profs: Vec<String> = self.checked_profiles().iter().map(|p| p.name.clone()).collect();
+        let disp = self.display_profile_name();
+        if !profs.iter().any(|p| p.eq_ignore_ascii_case(&disp)) {
+            profs.push(disp);
         }
+        profs
+    }
+
+    /// A signature of everything the scan depends on (NOT which items are ticked — ticking doesn't
+    /// change where an item lives). When it changes, the cached resolution is stale.
+    fn scan_signature(&self) -> String {
+        let mut profs = self.scan_profiles();
+        profs.sort();
+        let overrides: String = self
+            .rows
+            .iter()
+            .filter(|r| !r.path_override.trim().is_empty())
+            .map(|r| format!("{}={};", r.id, r.path_override))
+            .collect();
+        format!("{}|{}|{}", self.src_drive, profs.join(","), overrides)
+    }
+
+    /// Rebuild the resolved-path cache if its signature changed. Resolving touches the disk, so this
+    /// is the expensive bit we keep off the per-frame path.
+    fn ensure_scan(&mut self) {
+        let sig = self.scan_signature();
+        if sig == self.scan_sig && !self.scan.is_empty() {
+            return;
+        }
+        let mut map: HashMap<String, HashMap<&'static str, (String, bool)>> = HashMap::new();
+        for prof in self.scan_profiles() {
+            let root = self.profile_root(&prof);
+            let mut per: HashMap<&'static str, (String, bool)> = HashMap::new();
+            for r in &self.rows {
+                if is_special(r.id) {
+                    per.insert(r.id, (String::new(), true));
+                    continue;
+                }
+                let ov = self.item_override(r, &root);
+                let (path, exists) = match items::resolve(r.id, &ov) {
+                    Ok(s) => (
+                        s.first().map(|x| x.path.display().to_string()).unwrap_or_default(),
+                        s.iter().any(|x| x.path.exists()),
+                    ),
+                    Err(_) => (String::new(), false),
+                };
+                per.insert(r.id, (path, exists));
+            }
+            map.insert(prof, per);
+        }
+        self.scan = map;
+        self.scan_sig = sig;
+    }
+
+    /// Free space at the destination, cached by the dest string so we don't stat the disk each frame.
+    fn cached_free(&mut self) -> Option<u64> {
+        let dest = self.dest.trim().to_string();
+        if self.free_cache.as_ref().map(|(d, _)| d != &dest).unwrap_or(true) {
+            let v = if dest.is_empty() { None } else { free_space(Path::new(&dest)) };
+            self.free_cache = Some((dest, v));
+        }
+        self.free_cache.as_ref().and_then(|(_, v)| *v)
     }
 
     /// Expand the subfolder template for a given profile into a relative path.
@@ -487,25 +555,6 @@ impl SafeHarborApp {
     }
 
     /// Resolve the ticked items for every ticked profile into display lines for the review step.
-    fn review_lines(&self) -> Vec<ReviewLine> {
-        let mut lines = Vec::new();
-        for p in self.checked_profiles() {
-            let root = self.profile_root(&p.name);
-            for r in self.rows.iter().filter(|r| r.checked) {
-                let ov = self.item_override(r, &root);
-                if let Ok(srcs) = items::resolve(r.id, &ov) {
-                    let exists = srcs.iter().any(|s| s.path.exists());
-                    lines.push(ReviewLine {
-                        profile: p.name.clone(),
-                        label: r.label.to_string(),
-                        exists,
-                    });
-                }
-            }
-        }
-        lines
-    }
-
     fn selected_sound(&self) -> Option<PathBuf> {
         if self.sound_choice == SOUND_CUSTOM {
             return self.finish_sound.clone();
@@ -1333,8 +1382,10 @@ impl SafeHarborApp {
             return;
         }
 
-        // Gather display data for the active tab (avoids borrowing self.rows while rendering).
-        let root = self.display_root();
+        // Gather display data for the active tab from the cached scan (no per-frame disk access).
+        self.ensure_scan();
+        let disp = self.display_profile_name();
+        let resolved = self.scan.get(&disp);
         struct Card {
             idx: usize,
             id: &'static str,
@@ -1351,18 +1402,10 @@ impl SafeHarborApp {
                 continue;
             }
             let special = is_special(r.id);
-            let (path, exists) = if special {
-                (String::new(), true)
-            } else {
-                let ov = self.item_override(r, &root);
-                match items::resolve(r.id, &ov) {
-                    Ok(s) => (
-                        s.first().map(|x| x.path.display().to_string()).unwrap_or_default(),
-                        s.iter().any(|x| x.path.exists()),
-                    ),
-                    Err(_) => (String::new(), false),
-                }
-            };
+            let (path, exists) = resolved
+                .and_then(|m| m.get(r.id))
+                .cloned()
+                .unwrap_or_else(|| (String::new(), special));
             cards.push(Card { idx, id: r.id, label: r.label, cat: r.category, special, checked: r.checked, path, exists });
         }
 
@@ -1512,12 +1555,26 @@ impl SafeHarborApp {
             return;
         }
 
+        // Resolve from the cache (no per-frame disk access).
+        self.ensure_scan();
+        let free = self.cached_free();
+        let free_txt = free.map(|b| format!(" ({} free)", crate::util::human_bytes(b))).unwrap_or_default();
+
+        // Build the review lines from the cache.
+        let mut lines: Vec<(String, &'static str, &'static str, bool)> = Vec::new();
+        for p in self.checked_profiles() {
+            if let Some(map) = self.scan.get(&p.name) {
+                for r in self.rows.iter().filter(|r| r.checked) {
+                    let exists = map.get(r.id).map(|(_, e)| *e).unwrap_or(false);
+                    lines.push((p.name.clone(), r.label, r.id, exists));
+                }
+            }
+        }
+
         ui.label(egui::RichText::new("Selected items:").size(15.0).strong().color(TEXT));
         ui.add_space(6.0);
 
         // Destination header row with free space.
-        let free = free_space(Path::new(self.dest.trim()));
-        let free_txt = free.map(|b| format!(" ({} free)", crate::util::human_bytes(b))).unwrap_or_default();
         egui::Frame::NONE
             .fill(PANEL)
             .stroke(Stroke::new(1.0, BORDER))
@@ -1534,26 +1591,26 @@ impl SafeHarborApp {
             });
         ui.add_space(6.0);
 
-        let lines = self.review_lines();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(190.0).id_salt("review").show(ui, |ui| {
+        // The list fills the space between the header and the options card at the bottom.
+        let list_h = (ui.available_height() - 168.0).max(120.0);
+        egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(list_h).id_salt("review").show(ui, |ui| {
             if lines.is_empty() {
                 ui.label(egui::RichText::new("Nothing selected yet — go back and tick some items and a profile.").color(MUTED).size(12.5));
             }
-            for line in &lines {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::hover());
+            for (profile, label, id, exists) in &lines {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 23.0), Sense::hover());
                 let p = ui.painter();
                 let chip = Rect::from_center_size(Pos2::new(rect.left() + 13.0, rect.center().y), egui::vec2(20.0, 20.0));
-                let id = self.rows.iter().find(|r| r.label == line.label).map(|r| r.id).unwrap_or("");
-                paint_item_glyph(p, chip, id, if line.exists { STEP_BLUE } else { BORDER });
-                let col = if line.exists { TEXT } else { MUTED };
+                paint_item_glyph(p, chip, id, if *exists { STEP_BLUE } else { BORDER });
+                let col = if *exists { TEXT } else { MUTED };
                 p.text(
                     Pos2::new(rect.left() + 30.0, rect.center().y),
                     Align2::LEFT_CENTER,
-                    format!("{} - {}", line.profile, line.label),
+                    format!("{profile} - {label}"),
                     FontId::proportional(13.5),
                     col,
                 );
-                if !line.exists {
+                if !*exists {
                     p.text(
                         Pos2::new(rect.right() - 6.0, rect.center().y),
                         Align2::RIGHT_CENTER,
