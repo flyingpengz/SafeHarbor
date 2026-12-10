@@ -113,6 +113,15 @@ fn main() -> eframe::Result {
         }
     }
     let mut options = eframe::NativeOptions { viewport, ..Default::default() };
+    // Use DirectX 12 (with Windows' built-in WARP software renderer as the last resort) and
+    // OpenGL, but skip Vulkan: some Intel graphics drivers (igvk64.dll) crash the whole app
+    // just by being probed, before any window opens. Setting WGPU_BACKEND still overrides this.
+    #[cfg(windows)]
+    if std::env::var_os("WGPU_BACKEND").is_none() {
+        if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+            setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::GL;
+        }
+    }
     if screenshot.is_some() {
         options.run_and_return = true;
         #[cfg(target_os = "macos")]
