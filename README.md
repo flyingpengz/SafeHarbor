@@ -1,43 +1,74 @@
 # SafeHarbor
 
-A simple wizard for Windows that **backs up, restores and transfers** user profiles — personal
-folders, browsers, email, Office settings, cloud copies and public/shared data — with live progress,
-file‑conflict choices, exclusions, extra files/folders and an HTML log.
+SafeHarbor is my open-source backup tool for Windows. It backs up, restores and transfers Windows user profiles: your folders, browsers, email, Office settings, app stuff, all of it. You pick what you want, pick where it goes, and it handles the rest.
 
-Written in Rust with [egui](https://github.com/emilk/egui).
+Drives die. It's not an if, it's a when. Finding out you had NO copy of your photos is the worst feeling there is, so this is my answer to that. It's also what I reach for when somebody gets a new PC and wants everything moved over from the old one.
+
+![Home screen](shots/now.png)
+
+## What it does
+
+Open it up and you get three choices: **Back up**, **Restore**, or **Transfer**. From there it walks you through it step by step:
+
+1. **Pick the source.** Choose the drive Windows is on and which user profile(s) you want. That drive doesn't have to be the one you're running from, so you can pull data off a drive from a dead PC.
+2. **Pick where it goes.** You can drop it into a subfolder named by the date and/or computer name (`#DATE#`, `#COMPUTERNAME#`), so backups don't pile on top of each other.
+3. **Tick what you want.** Everything is laid out in four tabs: User's data, Public data, Extra files and folders, and Optional items. Each item shows where it lives, so you can see what it found before you commit.
+4. **Review and launch.** You see the exact list, set your options, and hit Launch. Then you can watch it go with a live log, a progress bar, and file and size counters.
+
+**Transfer** moves one user's stuff to another account (User A → User B). It's handy when someone made a new account, or when you're setting up a new machine.
+
+![Picking items](shots/user.png)
 
 ## What it can back up
 
-- **Personal folders:** Desktop, Documents, Pictures, Music, Videos, Downloads, Favorites, Links,
-  Searches, Screenshots, Camera Roll, captures, wallpaper, Start layout, avatar, and more.
-- **Browsers:** Firefox, SeaMonkey, Waterfox, Edge, Chrome, Opera, Opera GX, Chromium, Vivaldi, Brave
-  (cache can be skipped).
-- **Email:** Thunderbird, Outlook data files / signatures / rules, Windows (Live) Mail, Opera Mail,
-  Postbox, eM Client.
-- **Office:** templates, custom dictionaries, AutoCorrect, startup and ribbon customizations.
-- **Apps:** developer tools (VS Code, Windows Terminal, PowerShell profiles, Git/npm config,
-  JetBrains), chat (Discord, Slack, Signal, Telegram, Teams, WhatsApp, Zoom), game saves
-  (My Games, Minecraft), media tools (OBS, Audacity, VLC) and others.
-- **Cloud copies:** OneDrive, Dropbox, Google Drive, iCloud, MEGAsync, Hubic.
-- **Public / shared data** and reports: installed software and printers lists.
-- **Passwords & keys (your own data, for migration):** saved browser passwords, Wi‑Fi networks &
-  keys, the Windows product key, environment variables and Outlook account settings. These read only
-  from the local machine, are opt‑in, and are never sent anywhere.
+- **Personal folders:** Desktop, Documents, Pictures, Music, Videos, Downloads, Favorites, Links, Searches, Screenshots, Camera Roll, captures, wallpaper, Start layout, account picture, and more
+- **Browsers:** Chrome, Edge, Firefox, Brave, Vivaldi, Opera, Opera GX, Chromium, Waterfox, SeaMonkey (you can skip the cache so you're not copying gigs of junk)
+- **Email:** Thunderbird, Outlook (data files, signatures, rules), Windows (Live) Mail, eM Client, Postbox, Opera Mail
+- **Office:** templates, custom dictionaries, AutoCorrect, startup stuff and ribbon customizations
+- **Apps:**
+  - Dev tools: VS Code, Windows Terminal, PowerShell profiles, Git/npm config, JetBrains
+  - Chat apps: Discord, Slack, Signal, Telegram, Teams, WhatsApp, Zoom
+  - Game saves: My Games, Minecraft
+  - Media tools: OBS, Audacity, VLC
+- **Cloud folders:** OneDrive, Dropbox, Google Drive, iCloud, MEGAsync
+- **Public / shared data:** plus a list of installed software and printers, so you know what to reinstall
+- **Extra files and folders:** anything else you want to throw in
 
-## Build
+### The stuff people always forget
+
+SafeHarbor can also grab your **saved browser passwords**, your **Wi-Fi networks and keys**, your **Windows product key**, your **environment variables**, and your **Outlook account settings**. These are all off by default, so you have to tick them yourself.
+
+It only ever reads your own machine, and it never sends any of it anywhere. It just lands in your backup so you can carry it to a new PC. Treat those backups like the sensitive stuff they are.
+
+## Options
+
+- **If a file's already there:** ask me, overwrite it, skip it, keep both (renames the old one), or keep whichever is newest
+- **Exclusions:** skip junk by pattern, like `*.tmp`
+- **Purge old files** on the destination so your backup drive doesn't fill up with stuff you deleted ages ago
+- **Show total size before copy**, so you know if it'll actually fit
+- **When it's done:** do nothing, play a sound, quit, or shut the computer down (great for big jobs you run overnight)
+- If a file fails to copy, it tries again once before giving up and moving on, so one bad file doesn't kill the whole job
+
+Every run saves an **HTML log**, so you can see exactly what got copied, what got skipped, and what failed.
+
+## Updates
+
+SafeHarbor checks this repo's GitHub Releases when it starts. If there's a newer version, it offers to update itself. It won't install ANYTHING unless the download matches the SHA-256 checksum on the release.
+
+## Running it
+
+Grab `safeharbor.exe` from the [Releases](../../releases) page and run it. Run it as administrator if you want to back up other users' profiles or files Windows has locked down. It'll tell you on the home screen whether it has admin.
+
+## Building it yourself
+
+You'll need Rust (stable, MSVC toolchain) and the VS Build Tools.
 
 ```
 cargo build --release
 ```
 
-The executable is `target/release/safeharbor.exe`.
-
-## Updates
-
-SafeHarbor checks this repository's GitHub Releases on start‑up. When a newer release is published
-(with a `safeharbor.exe` asset and a matching `safeharbor.exe.sha256`), it offers to download and
-install it, verifying the SHA‑256 before replacing itself.
+The exe ends up in `target/release/safeharbor.exe`.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. Do what you want with it. See [LICENSE](LICENSE).
