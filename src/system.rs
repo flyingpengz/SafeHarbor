@@ -116,6 +116,137 @@ pub fn free_space(path: &Path) -> Option<u64> {
     }
 }
 
+/// Where a personal folder (Desktop, Documents, Pictures, Music, Videos, Downloads) really lives
+/// for a profile, when it has been moved (for example by OneDrive). `None` = the usual place.
+pub fn known_folder(profile: &str, name: &str) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    let key = format!("{}|{}", profile.trim_end_matches('\\').to_lowercase(), name.to_lowercase());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(&key) {
+        return hit.clone();
+    }
+    let found = find_known_folder(profile, name);
+    cache.lock().unwrap().insert(key, found.clone());
+    found
+}
+
+fn find_known_folder(profile: &str, name: &str) -> Option<String> {
+    let profile_path = Path::new(profile);
+    // 1. The signed-in user on this Windows: ask Windows where the folder is.
+    let me = std::env::var("USERPROFILE").unwrap_or_default();
+    if !me.is_empty() && me.trim_end_matches('\\').eq_ignore_ascii_case(profile.trim_end_matches('\\')) {
+        let value_name = match name {
+            "Desktop" => "Desktop",
+            "Documents" => "Personal",
+            "Pictures" => "My Pictures",
+            "Music" => "My Music",
+            "Videos" => "My Video",
+            "Downloads" => "{374DE290-123F-4565-9164-39C4925E467B}",
+            _ => return None,
+        };
+        if let Some(raw) = shell_folders().get(&value_name.to_lowercase()) {
+            let path = expand_env(raw, profile);
+            if Path::new(&path).is_dir() {
+                return if path.trim_end_matches('\\').eq_ignore_ascii_case(&profile_path.join(name).to_string_lossy()) {
+                    None
+                } else {
+                    Some(path)
+                };
+            }
+        }
+    }
+    // 2. Any other profile (or a drive from another PC): if the usual folder is empty and a
+    //    OneDrive folder has one with the same name, that's where the files went.
+    let plain = profile_path.join(name);
+    let plain_has_files = std::fs::read_dir(&plain)
+        .map(|rd| rd.flatten().any(|e| !e.file_name().to_string_lossy().eq_ignore_ascii_case("desktop.ini")))
+        .unwrap_or(false);
+    if plain_has_files {
+        return None;
+    }
+    let mut onedrives: Vec<PathBuf> = std::fs::read_dir(profile_path)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().to_lowercase().starts_with("onedrive") && e.path().is_dir())
+        .map(|e| e.path())
+        .collect();
+    onedrives.sort();
+    onedrives.into_iter().map(|d| d.join(name)).find(|d| d.is_dir()).map(|d| d.to_string_lossy().to_string())
+}
+
+/// The signed-in user's "User Shell Folders" (value name in lower case -> raw path).
+fn shell_folders() -> &'static std::collections::HashMap<String, String> {
+    use std::sync::OnceLock;
+    static MAP: OnceLock<std::collections::HashMap<String, String>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut map = std::collections::HashMap::new();
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders";
+        if let Ok(out) = hidden(Command::new("reg").args(["query", key])).output() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                for kind in ["REG_EXPAND_SZ", "REG_SZ"] {
+                    if let Some(idx) = line.find(&format!("    {kind}    ")) {
+                        let name = line[..idx].trim().to_lowercase();
+                        let value = line[idx + kind.len() + 8..].trim().to_string();
+                        if !name.is_empty() && !value.is_empty() {
+                            map.insert(name, value);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        map
+    })
+}
+
+/// Expand `%VARS%` in a registry path; `%USERPROFILE%` becomes the given profile folder.
+fn expand_env(raw: &str, profile: &str) -> String {
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        let Some(len) = rest[start + 1..].find('%') else { break };
+        let var = &rest[start + 1..start + 1 + len];
+        out.push_str(&rest[..start]);
+        if var.eq_ignore_ascii_case("USERPROFILE") {
+            out.push_str(profile.trim_end_matches('\\'));
+        } else {
+            out.push_str(&std::env::var(var).unwrap_or_else(|_| format!("%{var}%")));
+        }
+        rest = &rest[start + 2 + len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Make a picture the signed-in user's desktop background.
+pub fn set_wallpaper(path: &Path) -> Result<(), String> {
+    // Windows' own cached copy ("TranscodedWallpaper") has no extension; give it one so it loads.
+    let mut pic = path.to_path_buf();
+    if pic.extension().is_none() {
+        let with_ext = pic.with_extension("jpg");
+        std::fs::copy(&pic, &with_ext).map_err(|e| e.to_string())?;
+        pic = with_ext;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPIF_SENDWININICHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER};
+        let mut wide: Vec<u16> = pic.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let ok = unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, wide.as_mut_ptr().cast(), SPIF_UPDATEINIFILE | SPIF_SENDWININICHANGE) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pic;
+        Err("only available on Windows".into())
+    }
+}
+
 /// The current user's wallpaper file, from the Windows settings.
 pub fn wallpaper_path() -> Option<String> {
     let out = hidden(Command::new("reg").args(["query", r"HKCU\Control Panel\Desktop", "/v", "WallPaper"]))
@@ -221,6 +352,20 @@ pub fn gather(g: crate::items::Gen) -> Result<PathBuf, String> {
         }
         Gen::BrowserPasswords => {
             crate::creds::export_browser_passwords(&dir)?;
+        }
+        Gen::DesktopLayout => {
+            if reg_export(r"HKCU\Software\Microsoft\Windows\Shell\Bags\1\Desktop", &dir.join("desktop_icon_layout.reg")) {
+                let _ = std::fs::write(
+                    dir.join("HOW TO RESTORE.txt"),
+                    "To put the desktop icons back where they were:\r\n\r\n\
+                     1. Restore the Desktop folder first, so the icons exist.\r\n\
+                     2. Double-click desktop_icon_layout.reg and click Yes.\r\n\
+                     3. Sign out and back in (or restart Explorer in Task Manager).\r\n\r\n\
+                     Positions match best when the screen resolution and scaling are the same as on the old PC.\r\n",
+                );
+            } else {
+                let _ = std::fs::write(dir.join("README.txt"), "No saved desktop icon layout was found for this user.\r\n");
+            }
         }
     }
     #[cfg(not(windows))]

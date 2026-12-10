@@ -18,7 +18,20 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-pub const INDEX_FILE: &str = "OpenAutoBackup.json";
+pub const INDEX_FILE: &str = "SafeHarbor.json";
+/// Name used by backups made before the rename; still read so old backups can be restored.
+pub const LEGACY_INDEX_FILE: &str = "OpenAutoBackup.json";
+
+/// The backup index inside a backup folder (falls back to the old name for older backups).
+pub fn index_file(dir: &Path) -> PathBuf {
+    let new = dir.join(INDEX_FILE);
+    let old = dir.join(LEGACY_INDEX_FILE);
+    if !new.is_file() && old.is_file() {
+        old
+    } else {
+        new
+    }
+}
 /// Files above this size are copied in chunks so the progress bar moves during the copy.
 pub const PROGRESS_COPY_THRESHOLD: u64 = 0x3ff;
 pub const CHUNK: usize = 1 << 20;
@@ -145,7 +158,7 @@ impl BackupIndex {
 pub fn find_backups(root: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
-        if dir.join(INDEX_FILE).is_file() {
+        if index_file(dir).is_file() {
             out.push(dir.to_path_buf());
             return;
         }
@@ -182,6 +195,9 @@ pub struct JobSpec {
     /// Backup folder (backup mode): logs and the index go here.
     pub backup_root: Option<PathBuf>,
     pub index: Option<BackupIndex>,
+    /// Restore/transfer: a wallpaper picture to set as the signed-in user's desktop background
+    /// once everything is copied.
+    pub set_wallpaper: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -563,7 +579,17 @@ fn run(spec: JobSpec, ctx: &mut Ctx) {
         }
     }
 
-    // 7. Index and log.
+    // 7. Wallpaper (restore/transfer to the signed-in user).
+    if let Some(w) = &spec.set_wallpaper {
+        if !ctx.cancelled() && w.is_file() {
+            match system::set_wallpaper(w) {
+                Ok(()) => ctx.log(Level::Ok, format!("Desktop wallpaper set to \"{}\"", w.display())),
+                Err(e) => ctx.log(Level::Warning, format!("Could not set the desktop wallpaper ({})", e)),
+            }
+        }
+    }
+
+    // 8. Index and log.
     let cancelled = ctx.cancelled();
     {
         ctx.p.lock().unwrap().phase = Phase::Finishing;
@@ -902,7 +928,14 @@ fn save_html_log(spec: &JobSpec, lines: &[LogLine], started: chrono::DateTime<ch
 }
 
 pub fn app_data_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("HOME")).map(|p| PathBuf::from(p).join("OpenAutoBackup"))
+    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("HOME"))?);
+    let dir = base.join("SafeHarbor");
+    // Carry over settings and logs from before the rename.
+    let old = base.join("OpenAutoBackup");
+    if !dir.exists() && old.is_dir() {
+        let _ = fs::rename(&old, &dir);
+    }
+    Some(dir)
 }
 
 #[cfg(test)]
@@ -931,6 +964,7 @@ mod tests {
             after: AfterJob::Nothing,
             backup_root: None,
             index: None,
+            set_wallpaper: None,
         };
         for _ in 0..2 {
             let h = start(spec.clone(), || {});

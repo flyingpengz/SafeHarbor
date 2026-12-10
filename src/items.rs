@@ -85,6 +85,8 @@ pub enum Gen {
     OutlookProfiles,
     /// Saved passwords from this user's own browsers, as CSV (for migration).
     BrowserPasswords,
+    /// Where the desktop icons are placed (`.reg` export of Explorer's desktop layout).
+    DesktopLayout,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -184,6 +186,17 @@ pub static CATALOG: &[ItemDef] = &[
         default_on: true,
         browser: false,
         icon: ("W", TEAL),
+    },
+    ItemDef {
+        id: "DesktopLayout",
+        label: "Desktop icon positions",
+        category: PersonalFolders,
+        scope: Scope::User,
+        kind: Kind::Generated(Gen::DesktopLayout),
+        paths: &[],
+        default_on: true,
+        browser: false,
+        icon: ("⊞", BLUE),
     },
     user("QuickLaunch", "Quick Launch toolbar", PersonalFolders, &["{P}AppData\\Roaming\\Microsoft\\Internet Explorer\\Quick Launch"], false, ("Q", GRY)),
     user("Music", "My Music", PersonalFolders, &["{P}Music"], true, ("♪", ORA)),
@@ -404,7 +417,21 @@ pub const BROWSER_CACHE_DIRS: &[&str] = &[
 ];
 
 /// Turn a template into a real path.
+/// Personal folders Windows or OneDrive can move somewhere else (OneDrive "Known Folder Move"
+/// puts Desktop, Documents and Pictures under `OneDrive\`).
+const MOVABLE_FOLDERS: &[&str] = &["Desktop", "Documents", "Pictures", "Music", "Videos", "Downloads"];
+
 pub fn resolve(template: &str, profile: &str, drive_root: &str) -> String {
+    if !profile.is_empty() {
+        if let Some(rest) = template.strip_prefix("{P}") {
+            let first = rest.split('\\').next().unwrap_or("");
+            if MOVABLE_FOLDERS.contains(&first) {
+                if let Some(base) = crate::system::known_folder(profile, first) {
+                    return format!("{}{}", base.trim_end_matches('\\'), &rest[first.len()..]);
+                }
+            }
+        }
+    }
     let mut p = profile.to_string();
     if !p.ends_with('\\') {
         p.push('\\');

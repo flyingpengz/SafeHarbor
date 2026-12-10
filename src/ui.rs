@@ -650,7 +650,7 @@ fn drive_label(d: &str, _system: &str) -> String {
 }
 
 fn backup_label(p: &Path) -> String {
-    match BackupIndex::load(&p.join(engine::INDEX_FILE)) {
+    match BackupIndex::load(&engine::index_file(p)) {
         Some(i) => format!("{} - {} ({})", i.computer, i.date, p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()),
         None => p.display().to_string(),
     }

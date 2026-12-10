@@ -2,7 +2,7 @@
 //! The drawing code is in ui.rs.
 
 use crate::engine::{self, AfterJob, BackupIndex, IndexEntry, JobHandle, JobSpec, Mode, OnExists, Source, Task};
-use crate::items::{self, ItemDef, Kind, Scope, CATALOG};
+use crate::items::{self, Category, ItemDef, Kind, Scope, CATALOG};
 use crate::settings::Settings;
 use crate::system;
 use std::collections::HashMap;
@@ -263,11 +263,21 @@ impl App {
     }
 
     pub fn item_found(&mut self, user: &str, item: &'static ItemDef) -> bool {
-        if matches!(item.kind, Kind::Report(_) | Kind::Generated(_)) {
+        if let Kind::Generated(_) = item.kind {
+            // Gathered from the running Windows for the signed-in user only.
+            return self.mode == Mode::Backup && self.can_gather(user);
+        }
+        if let Kind::Report(_) = item.kind {
             return self.mode == Mode::Backup;
         }
         let text = self.path_text(user, item);
         items::split_patterns(&text).iter().any(|p| Path::new(p).exists())
+    }
+
+    /// Generated items (keys, Wi-Fi, icon layout...) read the running Windows as the signed-in
+    /// person, so they only make sense for that user, backing up this same Windows install.
+    fn can_gather(&self, user: &str) -> bool {
+        user.eq_ignore_ascii_case(&system::current_user()) && self.source_drive.eq_ignore_ascii_case(&self.system_drive)
     }
 
     pub fn init_checks(&mut self) {
@@ -275,7 +285,10 @@ impl App {
         let users = self.source_users();
         for item in CATALOG.iter() {
             let found = if item.scope == Scope::User { users.iter().any(|u| self.item_found(u, item)) } else { self.item_found("", item) };
-            self.checked.insert(item.id, found && item.default_on);
+            // Everything that's found is ticked, except passwords & keys (sensitive, opt-in) and
+            // whole cloud folders (already in the cloud, and copying them can download gigabytes).
+            let opt_in = matches!(item.category, Category::Security | Category::Cloud);
+            self.checked.insert(item.id, found && !opt_in);
         }
         self.viewing = 0;
         self.checks_ready = true;
@@ -435,7 +448,7 @@ impl App {
     }
 
     pub fn load_backup(&mut self, dir: &Path) {
-        self.index = BackupIndex::load(&dir.join(engine::INDEX_FILE)).map(|i| (dir.to_path_buf(), i));
+        self.index = BackupIndex::load(&engine::index_file(dir)).map(|i| (dir.to_path_buf(), i));
         self.links.clear();
         // Link users with the same name automatically.
         if let Some((_, idx)) = &self.index {
@@ -457,6 +470,9 @@ impl App {
 
     pub fn build_spec(&self) -> JobSpec {
         let mut tasks = Vec::new();
+        // Wallpaper picture to apply at the end (only for the person signed in to this PC).
+        let mut set_wallpaper: Option<PathBuf> = None;
+        let me = system::current_user();
         let mut entries = Vec::new();
         let date = chrono::Local::now().format("%Y-%m-%d").to_string();
         let backup_root = self.backup_root();
@@ -470,6 +486,9 @@ impl App {
                     let profile = system::profile_root(&self.source_drive, user);
                     for item in &user_items {
                         if let Kind::Generated(g) = item.kind {
+                            if !self.can_gather(user) {
+                                continue;
+                            }
                             let stored = PathBuf::from(user).join(item.id);
                             tasks.push(Task { label: format!("{} - {}", user, item.label), source: Source::Generated(g), target: backup_root.join(&stored) });
                             entries.push(IndexEntry { user: Some(user.clone()), item: item.id.to_string(), template: format!("{{P}}{}", item.id), stored: stored.to_string_lossy().to_string(), is_file: false });
@@ -570,6 +589,14 @@ impl App {
                         let def = items::find(&entry.item);
                         let label_item = def.map(|d| d.label).unwrap_or(entry.item.as_str());
                         let leaf = Path::new(&entry.stored).file_name().map(|f| f.to_os_string()).unwrap_or_default();
+                        if entry.item == "Wallpaper" && self.restore_to_original {
+                            if let Some(u) = &entry.user {
+                                if self.links.iter().any(|(s, t)| s == u && t.eq_ignore_ascii_case(&me)) {
+                                    let profile = system::profile_root(&self.system_drive, &me);
+                                    set_wallpaper = Some(PathBuf::from(items::resolve(&entry.template, &profile, &self.system_drive)));
+                                }
+                            }
+                        }
                         let (targets, label): (Vec<PathBuf>, String) = match &entry.user {
                             Some(u) => {
                                 let t = self
@@ -613,7 +640,12 @@ impl App {
                     for item in &user_items {
                         for src in self.sources_for(src_user, item) {
                             let target = if item.kind == Kind::Wallpaper {
-                                PathBuf::from(&dst_profile).join("Pictures").join("Wallpaper").join(Path::new(&src).file_name().unwrap_or_default())
+                                let w = PathBuf::from(items::resolve("{P}Pictures\\Wallpaper", &dst_profile, &self.system_drive))
+                                    .join(Path::new(&src).file_name().unwrap_or_default());
+                                if dst_user.eq_ignore_ascii_case(&me) {
+                                    set_wallpaper = Some(w.clone());
+                                }
+                                w
                             } else {
                                 match item.paths.iter().find(|t| items::resolve(t, &src_profile, &self.source_drive).eq_ignore_ascii_case(&src)) {
                                     Some(t) => PathBuf::from(items::resolve(t, &dst_profile, &self.system_drive)),
@@ -675,6 +707,7 @@ impl App {
             after: self.after,
             backup_root: if self.mode == Mode::Backup { Some(backup_root) } else { None },
             index,
+            set_wallpaper,
         }
     }
 
