@@ -62,7 +62,39 @@ fn save_png(path: &PathBuf, img: &egui::ColorImage) {
     }
 }
 
+/// Shows an error box (the release build has no console, so errors would otherwise vanish)
+/// and saves the same text to %TEMP%\SafeHarbor-error.txt.
+fn report_error(title: &str, text: &str) {
+    let log = std::env::temp_dir().join("SafeHarbor-error.txt");
+    let _ = std::fs::write(&log, format!("{title}\r\n\r\n{text}\r\n"));
+    let body = format!("{text}\n\nThese details were saved to:\n{}", log.display());
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let (t, b) = (wide(title), wide(&body));
+        unsafe {
+            MessageBoxW(std::ptr::null_mut(), b.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR);
+        }
+    }
+    #[cfg(not(windows))]
+    eprintln!("{title}: {body}");
+}
+
 fn main() -> eframe::Result {
+    // A crash on the main thread shows a message instead of the window silently never appearing.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        if std::thread::current().name() == Some("main") {
+            let trace = std::backtrace::Backtrace::force_capture();
+            report_error(
+                "SafeHarbor crashed",
+                &format!("SafeHarbor {} hit an unexpected error:\n\n{info}\n\n{trace}", env!("CARGO_PKG_VERSION")),
+            );
+        }
+    }));
+
     let args: Vec<String> = std::env::args().collect();
     let screenshot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1)).map(PathBuf::from);
 
@@ -92,7 +124,7 @@ fn main() -> eframe::Result {
         }
     }
     let page = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).cloned();
-    eframe::run_native(
+    let result = eframe::run_native(
         app::APP_NAME,
         options,
         Box::new(move |cc| {
@@ -102,5 +134,15 @@ fn main() -> eframe::Result {
             }
             Ok(Box::new(Runner(app)))
         }),
-    )
+    );
+    if let Err(e) = &result {
+        report_error(
+            "SafeHarbor couldn't start",
+            &format!(
+                "SafeHarbor {} couldn't open its window:\n\n{e}\n\nThis usually means the graphics driver is missing or too old. Installing the latest driver from the PC maker (or Windows Update) normally fixes it.",
+                env!("CARGO_PKG_VERSION")
+            ),
+        );
+    }
+    result
 }
