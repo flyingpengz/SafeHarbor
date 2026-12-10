@@ -1,0 +1,37 @@
+[package]
+name = "safeharbor"
+# 0.3.0 follows the v0.2.0 release on GitHub, so the updater never offers an older build.
+version = "0.3.0"
+edition = "2021"
+description = "SafeHarbor: open-source wizard to back up, restore and transfer Windows user profiles"
+license = "MIT"
+repository = "https://github.com/flyingpengz/SafeHarbor"
+
+[[bin]]
+name = "safeharbor"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.38"
+egui = "0.38"
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
+filetime = "0.2"
+# Updates from GitHub Releases.
+ureq = "2"
+sha2 = "0.10"
+semver = "1"
+self-replace = "1"
+# Saved-password migration (reads this user's own browser logins).
+rusqlite = { version = "0.32", features = ["bundled"] }
+aes-gcm = "0.10"
+base64 = "0.22"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Diagnostics_Debug", "Win32_System_Registry", "Win32_Security_Cryptography"] }
+
+[profile.release]
+opt-level = 2

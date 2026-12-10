@@ -1,0 +1,737 @@
+//! Wizard state, navigation and turning the person's choices into a copy job.
+//! The drawing code is in ui.rs. Layout numbers come from the original's forms (MECHANICS.md).
+
+use crate::engine::{self, AfterJob, BackupIndex, IndexEntry, JobHandle, JobSpec, Mode, OnExists, Source, Task};
+use crate::items::{self, ItemDef, Kind, Scope, CATALOG};
+use crate::settings::Settings;
+use crate::system;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+pub const APP_NAME: &str = "SafeHarbor";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Screen {
+    Welcome,
+    Settings,
+    Items(Tab),
+    Launch,
+    Job,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tab {
+    User,
+    Public,
+    Extra,
+    Optional,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 4] = [Tab::User, Tab::Public, Tab::Extra, Tab::Optional];
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::User => " User's data ",
+            Tab::Public => " Public data ",
+            Tab::Extra => " Extra files and folders ",
+            Tab::Optional => " Optional items ",
+        }
+    }
+}
+
+pub enum Modal {
+    Message(String),
+    About,
+    /// New release found on GitHub: install it or not.
+    Update,
+}
+
+pub struct ScreenshotState {
+    pub path: PathBuf,
+    pub frames: u32,
+    pub requested: bool,
+    pub image: Arc<Mutex<Option<Arc<egui::ColorImage>>>>,
+}
+
+pub struct App {
+    pub screen: Screen,
+    pub mode: Mode,
+    pub is_admin: bool,
+    pub system_drive: String,
+    pub drives: Vec<String>,
+    pub source_drive: String,
+    pub windows_dir: String,
+    pub profiles: Vec<String>,
+    pub user_checked: Vec<bool>,
+    pub local_profiles: Vec<String>,
+    pub backup_location: String,
+    pub use_subfolder: bool,
+    pub subfolder_pattern: String,
+    pub backups_found: Vec<PathBuf>,
+    pub index: Option<(PathBuf, BackupIndex)>,
+    pub link_src: usize,
+    pub link_dst: usize,
+    pub links: Vec<(String, String)>,
+    pub selected_link: Option<usize>,
+    pub viewing: usize,
+    pub checked: HashMap<&'static str, bool>,
+    pub paths: HashMap<(String, &'static str), String>,
+    pub skip_browser_cache: bool,
+    pub checks_ready: bool,
+    pub extra_folders: Vec<String>,
+    pub extra_files: Vec<String>,
+    pub selected_extra_folder: Option<usize>,
+    pub selected_extra_file: Option<usize>,
+    pub wildcards: String,
+    pub exclude_files_on: bool,
+    pub exclude_files: String,
+    pub exclude_folders_on: bool,
+    pub exclude_folders: Vec<String>,
+    pub selected_exclude: Option<usize>,
+    pub purge: bool,
+    pub keep_folder_dates: bool,
+    pub get_size: bool,
+    pub remove_source: bool,
+    pub restore_to_original: bool,
+    pub restore_location: String,
+    pub after: AfterJob,
+    pub on_exists: OnExists,
+    pub job: Option<JobHandle>,
+    pub apply_to_all: bool,
+    pub modal: Option<Modal>,
+    pub settings: Settings,
+    pub screenshot: Option<ScreenshotState>,
+    /// GitHub update check / install state.
+    pub update: crate::updater::Shared,
+    /// The update notice was dismissed for this session.
+    pub update_dismissed: bool,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>) -> Self {
+        crate::ui::install_fonts(&cc.egui_ctx);
+        crate::ui::style(&cc.egui_ctx);
+        let settings = Settings::load();
+        let system_drive = system::system_drive();
+        let drives = system::drives();
+        let profiles = system::list_profiles(&system_drive);
+        let me = system::current_user();
+        let user_checked = profiles.iter().map(|p| p.eq_ignore_ascii_case(&me)).collect();
+        let windows_dir = format!("{}WINDOWS", system_drive);
+        let update = crate::updater::new_shared();
+        // Look for a newer release on GitHub at start (not when only taking a screenshot).
+        if screenshot.is_none() {
+            let ctx = cc.egui_ctx.clone();
+            crate::updater::check_in_background(&update, move || ctx.request_repaint());
+        }
+        App {
+            update,
+            update_dismissed: false,
+            screen: Screen::Welcome,
+            mode: Mode::Backup,
+            is_admin: system::is_admin(),
+            source_drive: system_drive.clone(),
+            system_drive: system_drive.clone(),
+            drives,
+            windows_dir,
+            local_profiles: profiles.clone(),
+            profiles,
+            user_checked,
+            backup_location: settings.last_backup_folder.clone(),
+            use_subfolder: settings.backup_in_subfolder,
+            subfolder_pattern: settings.subfolder_pattern.clone(),
+            backups_found: Vec::new(),
+            index: None,
+            link_src: 0,
+            link_dst: 0,
+            links: Vec::new(),
+            selected_link: None,
+            viewing: 0,
+            checked: HashMap::new(),
+            paths: HashMap::new(),
+            skip_browser_cache: true,
+            checks_ready: false,
+            extra_folders: Vec::new(),
+            extra_files: Vec::new(),
+            selected_extra_folder: None,
+            selected_extra_file: None,
+            wildcards: String::new(),
+            exclude_files_on: settings.exclude_files_on,
+            exclude_files: settings.exclude_files.clone(),
+            exclude_folders_on: false,
+            exclude_folders: Vec::new(),
+            selected_exclude: None,
+            purge: false,
+            keep_folder_dates: settings.keep_folders_dates,
+            get_size: settings.get_backup_size_before_run,
+            remove_source: false,
+            restore_to_original: true,
+            restore_location: String::new(),
+            after: settings.after_job,
+            on_exists: settings.on_exists,
+            job: None,
+            apply_to_all: false,
+            modal: None,
+            settings,
+            screenshot: screenshot.map(|path| ScreenshotState { path, frames: 0, requested: false, image: Arc::new(Mutex::new(None)) }),
+        }
+    }
+
+    // ------------------------------------------------------------------ data helpers
+
+    /// The users whose items are shown and copied (source side).
+    pub fn source_users(&self) -> Vec<String> {
+        match self.mode {
+            Mode::Backup => self.profiles.iter().zip(&self.user_checked).filter(|(_, c)| **c).map(|(p, _)| p.clone()).collect(),
+            Mode::Restore | Mode::Transfer => {
+                let mut v: Vec<String> = Vec::new();
+                for (s, _) in &self.links {
+                    if !v.contains(s) {
+                        v.push(s.clone());
+                    }
+                }
+                v
+            }
+        }
+    }
+
+    pub fn link_sources(&self) -> Vec<String> {
+        match self.mode {
+            Mode::Restore => self.index.as_ref().map(|(_, i)| i.users.clone()).unwrap_or_default(),
+            _ => self.profiles.clone(),
+        }
+    }
+
+    /// Backup folder: location + optional subfolder pattern (#DATE# = yyyy-mm-dd, #COMPUTERNAME#).
+    pub fn backup_root(&self) -> PathBuf {
+        let mut root = PathBuf::from(self.backup_location.trim());
+        if self.use_subfolder {
+            let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+            let sub = self.subfolder_pattern.replace("#DATE#", &date).replace("#COMPUTERNAME#", &system::computer_name());
+            for part in sub.split('\\').filter(|s| !s.is_empty()) {
+                root.push(part);
+            }
+        }
+        root
+    }
+
+    pub fn public_hidden(&self) -> bool {
+        self.mode == Mode::Transfer && self.source_drive.eq_ignore_ascii_case(&self.system_drive)
+    }
+
+    fn default_paths(&self, user: Option<&str>, item: &ItemDef) -> Vec<String> {
+        match self.mode {
+            Mode::Restore => {
+                let Some((root, index)) = &self.index else { return vec![] };
+                index
+                    .entries
+                    .iter()
+                    .filter(|e| e.item == item.id && e.user.as_deref() == user)
+                    .map(|e| root.join(&e.stored).to_string_lossy().to_string())
+                    .collect()
+            }
+            _ => {
+                if matches!(item.kind, Kind::Report(_) | Kind::Generated(_)) {
+                    return vec![];
+                }
+                let profile = user.map(|u| system::profile_root(&self.source_drive, u)).unwrap_or_default();
+                if item.kind == Kind::Wallpaper {
+                    let me = system::current_user();
+                    if user.map(|u| u.eq_ignore_ascii_case(&me)).unwrap_or(false) && self.source_drive.eq_ignore_ascii_case(&self.system_drive) {
+                        if let Some(w) = system::wallpaper_path() {
+                            return vec![w];
+                        }
+                    }
+                }
+                item.paths.iter().map(|t| items::resolve(t, &profile, &self.source_drive)).collect()
+            }
+        }
+    }
+
+    /// The editable path text for a user ("" for public items) and an item.
+    pub fn path_text(&mut self, user: &str, item: &'static ItemDef) -> String {
+        let key = (user.to_string(), item.id);
+        if let Some(s) = self.paths.get(&key) {
+            return s.clone();
+        }
+        let u = if item.scope == Scope::User { Some(user) } else { None };
+        let found: Vec<String> = self.default_paths(u, item).into_iter().filter(|p| Path::new(p).exists()).collect();
+        let text = found.join("; ");
+        self.paths.insert(key, text.clone());
+        text
+    }
+
+    pub fn item_found(&mut self, user: &str, item: &'static ItemDef) -> bool {
+        if matches!(item.kind, Kind::Report(_) | Kind::Generated(_)) {
+            return self.mode == Mode::Backup;
+        }
+        let text = self.path_text(user, item);
+        items::split_patterns(&text).iter().any(|p| Path::new(p).exists())
+    }
+
+    pub fn init_checks(&mut self) {
+        self.paths.clear();
+        let users = self.source_users();
+        for item in CATALOG.iter() {
+            let found = if item.scope == Scope::User { users.iter().any(|u| self.item_found(u, item)) } else { self.item_found("", item) };
+            self.checked.insert(item.id, found && item.default_on);
+        }
+        self.viewing = 0;
+        self.checks_ready = true;
+    }
+
+    pub fn is_checked(&self, id: &str) -> bool {
+        *self.checked.get(id).unwrap_or(&false)
+    }
+
+    pub fn reset_job_state(&mut self) {
+        self.checks_ready = false;
+    }
+
+    // ------------------------------------------------------------------ navigation
+
+    pub fn next_from_settings(&mut self) {
+        match self.mode {
+            Mode::Backup => {
+                if self.source_users().is_empty() {
+                    self.modal = Some(Modal::Message("Please select at least one user.".into()));
+                    return;
+                }
+                if self.backup_location.trim().is_empty() {
+                    self.modal = Some(Modal::Message("Please choose a valid backup location !".into()));
+                    return;
+                }
+            }
+            Mode::Restore => {
+                if self.index.is_none() {
+                    self.modal = Some(Modal::Message("Please choose a valid backup location !".into()));
+                    return;
+                }
+                if self.links.is_empty() {
+                    self.modal = Some(Modal::Message("Please link at least one user from the backup to a user of this computer.".into()));
+                    return;
+                }
+            }
+            Mode::Transfer => {
+                if self.links.is_empty() {
+                    self.modal = Some(Modal::Message("Please link at least one source user to a target user.".into()));
+                    return;
+                }
+            }
+        }
+        self.init_checks();
+        self.screen = Screen::Items(Tab::User);
+    }
+
+    /// Opens a given page straight away (used with `--page` when taking screenshots).
+    /// Pages: welcome, settings, user, public, extra, optional, launch, transfer.
+    pub fn preview_page(&mut self, page: &str) {
+        if page == "transfer" {
+            self.set_mode(Mode::Transfer);
+            self.screen = Screen::Settings;
+            return;
+        }
+        if page == "welcome" {
+            return;
+        }
+        if page == "update" {
+            *self.update.lock().unwrap() = crate::updater::preview_state();
+            return;
+        }
+        self.set_mode(Mode::Backup);
+        if self.backup_location.trim().is_empty() {
+            self.backup_location = std::env::temp_dir().to_string_lossy().to_string();
+        }
+        if page == "settings" {
+            self.screen = Screen::Settings;
+            return;
+        }
+        self.init_checks();
+        self.screen = match page {
+            "public" => Screen::Items(Tab::Public),
+            "extra" => Screen::Items(Tab::Extra),
+            "optional" => Screen::Items(Tab::Optional),
+            "launch" => Screen::Launch,
+            _ => Screen::Items(Tab::User),
+        };
+    }
+
+    pub fn go_launch(&mut self) {
+        let any_user = CATALOG.iter().any(|i| i.scope == Scope::User && self.is_checked(i.id));
+        let any_public = CATALOG.iter().any(|i| i.scope == Scope::Public && self.is_checked(i.id));
+        let any_extra = !self.extra_folders.is_empty() || !self.extra_files.is_empty() || !self.wildcards.trim().is_empty();
+        if !any_user && !any_public && !any_extra {
+            self.modal = Some(Modal::Message(if self.mode == Mode::Restore { "Please choose something to restore !".into() } else { "Please choose something to backup !".into() }));
+            return;
+        }
+        self.screen = Screen::Launch;
+    }
+
+    pub fn next_tab(&self, tab: Tab) -> Option<Screen> {
+        match tab {
+            Tab::User => {
+                if self.public_hidden() {
+                    Some(Screen::Items(Tab::Extra))
+                } else {
+                    Some(Screen::Items(Tab::Public))
+                }
+            }
+            Tab::Public => Some(Screen::Items(Tab::Extra)),
+            Tab::Extra => Some(Screen::Items(Tab::Optional)),
+            Tab::Optional => None,
+        }
+    }
+
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+        self.links.clear();
+        self.selected_link = None;
+        self.link_src = 0;
+        self.link_dst = 0;
+        self.index = None;
+        self.backups_found.clear();
+        self.reset_job_state();
+        if mode == Mode::Transfer {
+            // Default the source to another drive with user profiles, if there is one.
+            if let Some(d) = self.drives.iter().find(|d| !d.eq_ignore_ascii_case(&self.system_drive) && !system::list_profiles(d).is_empty()) {
+                self.source_drive = d.clone();
+            } else {
+                self.source_drive = self.system_drive.clone();
+            }
+        } else {
+            self.source_drive = self.system_drive.clone();
+        }
+        self.refresh_profiles();
+        if mode == Mode::Restore {
+            let loc = self.backup_location.clone();
+            self.scan_backups(&loc);
+        }
+        self.screen = Screen::Settings;
+    }
+
+    pub fn refresh_profiles(&mut self) {
+        self.profiles = system::list_profiles(&self.source_drive);
+        let me = system::current_user();
+        let same = self.source_drive.eq_ignore_ascii_case(&self.system_drive);
+        self.user_checked = self.profiles.iter().map(|p| same && p.eq_ignore_ascii_case(&me)).collect();
+        if !same && self.mode == Mode::Backup {
+            self.user_checked = vec![true; self.profiles.len()];
+        }
+        self.windows_dir = format!("{}WINDOWS", self.source_drive);
+        if self.mode != Mode::Restore {
+            self.links.clear();
+        }
+        self.link_src = 0;
+    }
+
+    pub fn scan_backups(&mut self, folder: &str) {
+        self.backups_found = if folder.trim().is_empty() { vec![] } else { engine::find_backups(Path::new(folder.trim())) };
+        self.index = None;
+        self.links.clear();
+        if let Some(first) = self.backups_found.first().cloned() {
+            self.load_backup(&first);
+        }
+    }
+
+    pub fn load_backup(&mut self, dir: &Path) {
+        self.index = BackupIndex::load(&dir.join(engine::INDEX_FILE)).map(|i| (dir.to_path_buf(), i));
+        self.links.clear();
+        // Link users with the same name automatically.
+        if let Some((_, idx)) = &self.index {
+            for u in &idx.users {
+                if let Some(local) = self.local_profiles.iter().find(|l| l.eq_ignore_ascii_case(u)) {
+                    self.links.push((u.clone(), local.clone()));
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ job
+
+    fn sources_for(&self, user: &str, item: &ItemDef) -> Vec<String> {
+        let key = (user.to_string(), item.id);
+        let text = self.paths.get(&key).cloned().unwrap_or_default();
+        items::split_patterns(&text)
+    }
+
+    pub fn build_spec(&self) -> JobSpec {
+        let mut tasks = Vec::new();
+        let mut entries = Vec::new();
+        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let backup_root = self.backup_root();
+        let users = self.source_users();
+        let user_items: Vec<&'static ItemDef> = CATALOG.iter().filter(|i| i.scope == Scope::User && self.is_checked(i.id)).collect();
+        let public_items: Vec<&'static ItemDef> = CATALOG.iter().filter(|i| i.scope == Scope::Public && self.is_checked(i.id)).collect();
+
+        match self.mode {
+            Mode::Backup => {
+                for user in &users {
+                    let profile = system::profile_root(&self.source_drive, user);
+                    for item in &user_items {
+                        if let Kind::Generated(g) = item.kind {
+                            let stored = PathBuf::from(user).join(item.id);
+                            tasks.push(Task { label: format!("{} - {}", user, item.label), source: Source::Generated(g), target: backup_root.join(&stored) });
+                            entries.push(IndexEntry { user: Some(user.clone()), item: item.id.to_string(), template: format!("{{P}}{}", item.id), stored: stored.to_string_lossy().to_string(), is_file: false });
+                            continue;
+                        }
+                        let sources = self.sources_for(user, item);
+                        let multi = sources.len() > 1;
+                        for (i, src) in sources.iter().enumerate() {
+                            let mut stored = PathBuf::from(user).join(item.id);
+                            if multi {
+                                stored.push(i.to_string());
+                            }
+                            let source = make_source(item, src);
+                            let is_file = matches!(source, Source::File(_));
+                            let file_name = Path::new(src).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+                            if is_file {
+                                stored.push(&file_name);
+                            }
+                            // Where a restore puts it back: the template matching this path.
+                            let template = if item.kind == Kind::Wallpaper {
+                                format!("{{P}}Pictures\\Wallpaper\\{}", file_name)
+                            } else {
+                                item.paths
+                                    .iter()
+                                    .find(|t| items::resolve(t, &profile, &self.source_drive).eq_ignore_ascii_case(src))
+                                    .map(|t| t.to_string())
+                                    .unwrap_or_else(|| src.clone())
+                            };
+                            tasks.push(Task { label: format!("{} - {}", user, item.label), source, target: backup_root.join(&stored) });
+                            entries.push(IndexEntry { user: Some(user.clone()), item: item.id.to_string(), template, stored: stored.to_string_lossy().to_string(), is_file });
+                        }
+                    }
+                }
+                for item in &public_items {
+                    if let Kind::Report(r) = item.kind {
+                        let name = match r {
+                            items::Report::InstalledSoftware => format!("InstalledSoftwareList_{}.csv", date),
+                            items::Report::Printers => format!("PrintersList_{}.csv", date),
+                        };
+                        let stored = PathBuf::from("Public").join("Reports").join(&name);
+                        tasks.push(Task { label: item.label.to_string(), source: Source::Report(r), target: backup_root.join(&stored) });
+                        entries.push(IndexEntry { user: None, item: item.id.to_string(), template: format!("{{D}}Users\\Public\\Desktop\\{}", name), stored: stored.to_string_lossy().to_string(), is_file: true });
+                        continue;
+                    }
+                    let sources = self.sources_for("", item);
+                    let multi = sources.len() > 1;
+                    for (i, src) in sources.iter().enumerate() {
+                        let mut stored = PathBuf::from("Public").join(item.id);
+                        if multi {
+                            stored.push(i.to_string());
+                        }
+                        let source = make_source(item, src);
+                        let is_file = matches!(source, Source::File(_));
+                        if is_file {
+                            stored.push(Path::new(src).file_name().unwrap_or_default());
+                        }
+                        let template = item
+                            .paths
+                            .iter()
+                            .find(|t| items::resolve(t, "", &self.source_drive).eq_ignore_ascii_case(src))
+                            .map(|t| t.to_string())
+                            .unwrap_or_else(|| src.clone());
+                        tasks.push(Task { label: item.label.to_string(), source, target: backup_root.join(&stored) });
+                        entries.push(IndexEntry { user: None, item: item.id.to_string(), template, stored: stored.to_string_lossy().to_string(), is_file });
+                    }
+                }
+                for folder in &self.extra_folders {
+                    let stored = PathBuf::from("AdditionalFolders").join(drive_less(folder));
+                    tasks.push(Task { label: format!("Additional Folders - {}", folder), source: Source::Dir { path: folder.into(), patterns: None, browser: false }, target: backup_root.join(&stored) });
+                    entries.push(IndexEntry { user: None, item: "AdditionalFolders".into(), template: folder.clone(), stored: stored.to_string_lossy().to_string(), is_file: false });
+                }
+                for file in &self.extra_files {
+                    let stored = PathBuf::from("AdditionalFiles").join(drive_less(file));
+                    tasks.push(Task { label: "Additional Files".into(), source: Source::File(file.into()), target: backup_root.join(&stored) });
+                    entries.push(IndexEntry { user: None, item: "AdditionalFiles".into(), template: file.clone(), stored: stored.to_string_lossy().to_string(), is_file: true });
+                }
+                let pats = items::split_patterns(&self.wildcards);
+                if !pats.is_empty() {
+                    let stored = PathBuf::from("AdditionalFiles").join("Search");
+                    tasks.push(Task {
+                        label: format!("Search files on system drive ({})", self.wildcards.trim()),
+                        source: Source::Dir { path: PathBuf::from(&self.source_drive), patterns: Some(pats), browser: false },
+                        target: backup_root.join(&stored),
+                    });
+                    entries.push(IndexEntry { user: None, item: "AdditionalFiles".into(), template: "{D}".into(), stored: stored.to_string_lossy().to_string(), is_file: false });
+                }
+            }
+            Mode::Restore => {
+                if let Some((root, index)) = &self.index {
+                    for entry in &index.entries {
+                        let wanted = match entry.item.as_str() {
+                            "AdditionalFolders" | "AdditionalFiles" => true,
+                            id => self.is_checked(id),
+                        };
+                        if !wanted {
+                            continue;
+                        }
+                        let def = items::find(&entry.item);
+                        let label_item = def.map(|d| d.label).unwrap_or(entry.item.as_str());
+                        let leaf = Path::new(&entry.stored).file_name().map(|f| f.to_os_string()).unwrap_or_default();
+                        let (targets, label): (Vec<PathBuf>, String) = match &entry.user {
+                            Some(u) => {
+                                let t = self
+                                    .links
+                                    .iter()
+                                    .filter(|(s, _)| s == u)
+                                    .map(|(_, t)| {
+                                        if self.restore_to_original {
+                                            PathBuf::from(items::resolve(&entry.template, &system::profile_root(&self.system_drive, t), &self.system_drive))
+                                        } else {
+                                            PathBuf::from(self.restore_location.trim()).join(t).join(&entry.item).join(&leaf)
+                                        }
+                                    })
+                                    .collect();
+                                (t, format!("{} - {}", u, label_item))
+                            }
+                            None => {
+                                let t = if !self.restore_to_original {
+                                    PathBuf::from(self.restore_location.trim()).join(&entry.stored)
+                                } else if entry.template == "{D}" {
+                                    // A search of the whole drive was stored relative to the drive root.
+                                    PathBuf::from(&self.system_drive)
+                                } else {
+                                    PathBuf::from(items::resolve(&entry.template, "", &self.system_drive))
+                                };
+                                (vec![t], label_item.to_string())
+                            }
+                        };
+                        let src = root.join(&entry.stored);
+                        for target in targets {
+                            let source = if entry.is_file { Source::File(src.clone()) } else { Source::Dir { path: src.clone(), patterns: None, browser: false } };
+                            tasks.push(Task { label: label.clone(), source, target });
+                        }
+                    }
+                }
+            }
+            Mode::Transfer => {
+                for (src_user, dst_user) in &self.links {
+                    let dst_profile = system::profile_root(&self.system_drive, dst_user);
+                    let src_profile = system::profile_root(&self.source_drive, src_user);
+                    for item in &user_items {
+                        for src in self.sources_for(src_user, item) {
+                            let target = if item.kind == Kind::Wallpaper {
+                                PathBuf::from(&dst_profile).join("Pictures").join("Wallpaper").join(Path::new(&src).file_name().unwrap_or_default())
+                            } else {
+                                match item.paths.iter().find(|t| items::resolve(t, &src_profile, &self.source_drive).eq_ignore_ascii_case(&src)) {
+                                    Some(t) => PathBuf::from(items::resolve(t, &dst_profile, &self.system_drive)),
+                                    None => PathBuf::from(&dst_profile).join(item.id),
+                                }
+                            };
+                            tasks.push(Task { label: format!("{} => {} - {}", src_user, dst_user, item.label), source: make_source(item, &src), target });
+                        }
+                    }
+                }
+                if !self.public_hidden() {
+                    for item in &public_items {
+                        if let Kind::Report(_) = item.kind {
+                            continue;
+                        }
+                        for src in self.sources_for("", item) {
+                            let tpl = item.paths.iter().find(|t| items::resolve(t, "", &self.source_drive).eq_ignore_ascii_case(&src));
+                            let Some(t) = tpl else { continue };
+                            let target = PathBuf::from(items::resolve(t, "", &self.system_drive));
+                            tasks.push(Task { label: item.label.to_string(), source: make_source(item, &src), target });
+                        }
+                    }
+                }
+                for folder in &self.extra_folders {
+                    let target = PathBuf::from(&self.system_drive).join(strip_drive(folder));
+                    tasks.push(Task { label: format!("Additional Folders - {}", folder), source: Source::Dir { path: folder.into(), patterns: None, browser: false }, target });
+                }
+                for file in &self.extra_files {
+                    let target = PathBuf::from(&self.system_drive).join(strip_drive(file));
+                    tasks.push(Task { label: "Additional Files".into(), source: Source::File(file.into()), target });
+                }
+            }
+        }
+
+        let index = if self.mode == Mode::Backup {
+            Some(BackupIndex {
+                app: APP_NAME.into(),
+                version: 1,
+                computer: system::computer_name(),
+                date: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+                source_drive: self.source_drive.clone(),
+                users: users.clone(),
+                entries,
+            })
+        } else {
+            None
+        };
+        JobSpec {
+            mode: self.mode,
+            tasks,
+            exclude_files: if self.exclude_files_on { items::split_patterns(&self.exclude_files) } else { vec![] },
+            exclude_dirs: if self.exclude_folders_on { self.exclude_folders.iter().map(PathBuf::from).collect() } else { vec![] },
+            skip_browser_cache: self.skip_browser_cache,
+            on_exists: self.on_exists,
+            purge: self.purge && self.mode == Mode::Backup,
+            keep_folder_dates: self.keep_folder_dates,
+            check_size: self.get_size,
+            remove_source: self.remove_source && self.mode != Mode::Backup,
+            after: self.after,
+            backup_root: if self.mode == Mode::Backup { Some(backup_root) } else { None },
+            index,
+        }
+    }
+
+    pub fn start_job(&mut self, ctx: &egui::Context) {
+        if self.mode == Mode::Restore && !self.restore_to_original && self.restore_location.trim().is_empty() {
+            self.modal = Some(Modal::Message("Please choose a valid backup location !".into()));
+            return;
+        }
+        let spec = self.build_spec();
+        if spec.tasks.is_empty() {
+            self.modal = Some(Modal::Message("No file to copy".into()));
+            return;
+        }
+        // Remember the choices for next time (like the original's [CONFIG] section).
+        self.settings.last_backup_folder = self.backup_location.clone();
+        self.settings.backup_in_subfolder = self.use_subfolder;
+        self.settings.subfolder_pattern = self.subfolder_pattern.clone();
+        self.settings.keep_folders_dates = self.keep_folder_dates;
+        self.settings.get_backup_size_before_run = self.get_size;
+        self.settings.on_exists = self.on_exists;
+        self.settings.after_job = self.after;
+        self.settings.exclude_files = self.exclude_files.clone();
+        self.settings.exclude_files_on = self.exclude_files_on;
+        self.settings.save();
+        let c = ctx.clone();
+        self.job = Some(engine::start(spec, move || c.request_repaint()));
+        self.apply_to_all = false;
+        self.screen = Screen::Job;
+    }
+}
+
+fn make_source(item: &ItemDef, path: &str) -> Source {
+    let p = PathBuf::from(path);
+    match item.kind {
+        Kind::Patterns(pats) => Source::Dir { path: p, patterns: Some(pats.iter().map(|s| s.to_string()).collect()), browser: false },
+        Kind::File | Kind::Wallpaper => {
+            if p.is_dir() {
+                Source::Dir { path: p, patterns: None, browser: item.browser }
+            } else {
+                Source::File(p)
+            }
+        }
+        Kind::Folder => Source::Dir { path: p, patterns: None, browser: item.browser },
+        Kind::Report(r) => Source::Report(r),
+        Kind::Generated(g) => Source::Generated(g),
+    }
+}
+
+/// "C:\Data\x" -> "C\Data\x" ; "\\server\share\x" -> "server\share\x" (layout inside a backup).
+pub fn drive_less(path: &str) -> PathBuf {
+    let s = path.trim_start_matches("\\\\");
+    PathBuf::from(s.replacen(':', "", 1))
+}
+
+/// "E:\Data\x" -> "Data\x" (same place on another drive).
+pub fn strip_drive(path: &str) -> PathBuf {
+    let p = Path::new(path);
+    let rest: PathBuf = p.components().skip_while(|c| matches!(c, std::path::Component::Prefix(_) | std::path::Component::RootDir)).collect();
+    rest
+}
