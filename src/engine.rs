@@ -1,9 +1,8 @@
 //! The copy engine: lists the files, copies them on a background thread and reports progress.
 //!
-//! Rules follow the original's CopyFileTask (function 0x7d8a98, see MECHANICS.md):
-//! copy, check that the target exists, on failure log a warning and try exactly once more,
-//! then log "Copy failed. Skipping to next file", count a failure and check that the target
-//! drive is still reachable (asking Continue / Cancel if it is not).
+//! Copy rules: copy each file, check that the target exists, and on failure log a warning and try
+//! exactly once more; then log "Copy failed. Skipping to next file", count a failure and check that
+//! the target drive is still reachable (asking Continue / Cancel if it is not).
 
 #![allow(deprecated)] // filetime::set_file_mtime also works on folders, which std::fs::set_times does not on Windows
 
@@ -20,13 +19,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 pub const INDEX_FILE: &str = "OpenAutoBackup.json";
-/// Files above this size are copied in chunks so the progress bar moves during the copy
-/// (the original switches to CopyFileEx with a progress routine above 0x3ff bytes).
+/// Files above this size are copied in chunks so the progress bar moves during the copy.
 pub const PROGRESS_COPY_THRESHOLD: u64 = 0x3ff;
 pub const CHUNK: usize = 1 << 20;
-/// The progress bar's range (original ProgressBar.Max = 10000).
+/// The progress bar's range.
 pub const PROGRESS_MAX: u32 = 10_000;
-/// How many extra attempts after a failed copy (original: one retry with CopyFileW).
+/// How many extra attempts to make after a failed copy.
 pub const RETRIES: u32 = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -707,7 +705,7 @@ fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists)
     }
 
     let moving = spec.remove_source && spec.mode != Mode::Backup;
-    // Same drive and moving: a rename is enough (the original uses MoveFileEx here).
+    // Same drive and moving: a rename is enough.
     if moving && same_drive(&job.src, &job.dst) {
         let _ = fs::remove_file(&job.dst);
         if fs::rename(&job.src, &job.dst).is_ok() {
@@ -874,7 +872,7 @@ fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// Save the log as a web page: `Backup_Log_-_yyyy-mm-dd_-_hh-nn-ss.htm` (name pattern from the original).
+/// Save the log as a web page: `Backup_Log_-_yyyy-mm-dd_-_hh-nn-ss.htm`.
 fn save_html_log(spec: &JobSpec, lines: &[LogLine], started: chrono::DateTime<chrono::Local>) -> Option<PathBuf> {
     let name = format!("{}_Log_-_{}_-_{}.htm", spec.mode.log_prefix(), started.format("%Y-%m-%d"), started.format("%H-%M-%S"));
     let mut body = String::new();

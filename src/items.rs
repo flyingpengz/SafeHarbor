@@ -3,8 +3,7 @@
 //! Paths are templates:
 //!   `{P}` = the user's profile folder (for example `C:\Users\Sam`)
 //!   `{D}` = the root of the Windows drive (for example `C:\`)
-//! Item names and the category order follow the original program's screens
-//! (see MECHANICS.md); the paths are the usual Windows locations.
+//! The paths are the usual Windows locations for each item.
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Scope {
@@ -96,8 +95,7 @@ pub struct ItemDef {
     pub scope: Scope,
     pub kind: Kind,
     pub paths: &'static [&'static str],
-    /// Checked automatically when it is found (estimated: the original's form starts every box
-    /// unchecked and fills them in at run time).
+    /// Checked automatically when it is found.
     pub default_on: bool,
     /// Browser profile: cache folders can be skipped.
     pub browser: bool,
@@ -170,7 +168,7 @@ const GRY: [u8; 3] = [100, 110, 120];
 const TEAL: [u8; 3] = [30, 150, 160];
 
 pub static CATALOG: &[ItemDef] = &[
-    // ---- Personal folders (order of the original's cards) ----
+    // ---- Personal folders ----
     user("Desktop", "Windows desktop", PersonalFolders, &["{P}Desktop"], true, ("D", BLUE)),
     user("Documents", "My documents", PersonalFolders, &["{P}Documents"], true, ("Dc", YEL)),
     user("Pictures", "My Pictures", PersonalFolders, &["{P}Pictures"], true, ("P", GRN)),

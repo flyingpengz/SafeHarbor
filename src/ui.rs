@@ -1,5 +1,5 @@
 //! Drawing: the top bar, tabs, welcome page and the users / location page.
-//! Positions are the original's (800 x 516 window, top bar 85 high, tab bar 28 high).
+//! Positions assume an 800 x 516 window, top bar 85 high, tab bar 28 high.
 
 use crate::app::{App, Modal, Screen, Tab, APP_NAME};
 use crate::engine::{self, BackupIndex, Mode, Phase};
@@ -163,7 +163,7 @@ impl App {
         let cx = area.center().x;
         draw_watermark(&painter, area);
         painter.text(pos2(cx, area.top() + 50.0), Align2::CENTER_CENTER, "What do you want to do ?", font(20.0), Color32::from_gray(0xE8));
-        // New version notice, where the original shows its "Get ... <version>" download link.
+        // New version notice: a "Get SafeHarbor <version>" download link.
         let notice = match &*self.update.lock().unwrap() {
             updater::State::Available(a) if !self.update_dismissed => Some(format!("Get SafeHarbor {}", a.version)),
             updater::State::Installing(v) => Some(format!("Installing SafeHarbor {} ...", v)),
@@ -452,7 +452,7 @@ impl App {
                 }
             });
         });
-        // Choosing the target user links the two accounts (as in the original).
+        // Choosing the target user links the two accounts.
         ui.scope_builder(UiBuilder::new().max_rect(Rect::from_min_size(p.min + vec2(half + 2.0, 34.0), vec2(half - 8.0, 29.0))), |ui| {
             let shown = targets.get(link_dst).cloned().unwrap_or_default();
             ComboBox::from_id_salt("link_dst").width(half - 16.0).selected_text(egui::RichText::new(shown).font(font(16.0))).show_ui(ui, |ui| {
@@ -619,7 +619,7 @@ fn update_section(ui: &mut Ui, state: &updater::State, job_running: bool, check:
     }
 }
 
-/// White, borderless text box frame (the original's flat path edits).
+/// White, borderless text box frame for the flat path edits.
 pub fn white_frame() -> egui::Frame {
     egui::Frame::NONE.fill(Color32::WHITE).inner_margin(egui::Margin { left: 6, right: 32, top: 4, bottom: 4 })
 }
@@ -681,7 +681,7 @@ fn draw_mode_icon(p: &egui::Painter, r: Rect, mode: Mode) {
     }
 }
 
-/// Faint SafeHarbor sailboat behind the first pages (same place as the original's big logo).
+/// Faint SafeHarbor sailboat watermark behind the first pages.
 /// Drawn from the brand logo's shapes on a 100 x 100 grid, as light tints of the background.
 pub fn draw_watermark(p: &egui::Painter, area: Rect) {
     let faint = theme::lerp(BG, Color32::WHITE, 0.07);
@@ -744,7 +744,7 @@ pub fn draw_user_icon(p: &egui::Painter, r: Rect) {
     p.add(egui::Shape::convex_polygon(vec![c + vec2(-10.0, 11.0), c + vec2(-7.0, 2.0), c + vec2(7.0, 2.0), c + vec2(10.0, 11.0)], col, Stroke::NONE));
 }
 
-/// Use Segoe UI (the original's font) when Windows has it.
+/// Use Segoe UI when Windows has it.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());

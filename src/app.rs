@@ -1,5 +1,5 @@
 //! Wizard state, navigation and turning the person's choices into a copy job.
-//! The drawing code is in ui.rs. Layout numbers come from the original's forms (MECHANICS.md).
+//! The drawing code is in ui.rs.
 
 use crate::engine::{self, AfterJob, BackupIndex, IndexEntry, JobHandle, JobSpec, Mode, OnExists, Source, Task};
 use crate::items::{self, ItemDef, Kind, Scope, CATALOG};
@@ -688,7 +688,7 @@ impl App {
             self.modal = Some(Modal::Message("No file to copy".into()));
             return;
         }
-        // Remember the choices for next time (like the original's [CONFIG] section).
+        // Remember the choices for next time.
         self.settings.last_backup_folder = self.backup_location.clone();
         self.settings.backup_in_subfolder = self.use_subfolder;
         self.settings.subfolder_pattern = self.subfolder_pattern.clone();

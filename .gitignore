@@ -4,6 +4,10 @@
 # Release binaries are published as GitHub Release assets, not committed
 /dist
 
+# Internal build/design notes (kept locally, not part of the published project)
+MECHANICS.md
+mechanics.json
+
 # OS / editor noise
 Thumbs.db
 desktop.ini

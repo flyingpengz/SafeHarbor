@@ -1,5 +1,5 @@
-//! Colours and drawing helpers. The layout follows the original; the colours and logo are the
-//! SafeHarbor brand's (navy-to-harbor-blue header, teal accent, category colours).
+//! Colours and drawing helpers: the SafeHarbor brand palette (navy-to-harbor-blue header, teal
+//! accent, category colours) and simple vector icons.
 
 use crate::items::Category;
 use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontFamily, FontId, Painter, Rect, Response, Sense, Stroke, StrokeKind, Ui};
@@ -85,7 +85,7 @@ pub fn rgb(c: [u8; 3]) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
 }
 
-/// Vertical gradient (the original's TopGradient: StartColor #020281 → EndColor #4972A9).
+/// Vertical gradient between a top and bottom colour.
 pub fn vertical_gradient(painter: &Painter, rect: Rect, top: Color32, bottom: Color32) {
     let steps = 64;
     for i in 0..steps {
@@ -151,13 +151,13 @@ pub fn button_primary(ui: &mut Ui, rect: Rect, text: &str, size: f32, enabled: b
     resp
 }
 
-/// The original's 19x20 picture check box.
+/// A 19x20 picture check box.
 pub fn check_box(painter: &Painter, rect: Rect, checked: bool, enabled: bool) {
     let r = Rect::from_min_size(rect.min, vec2(17.0, 17.0)).translate(vec2(1.0, 1.5));
     let fill = if enabled { Color32::WHITE } else { Color32::from_gray(225) };
     painter.rect_filled(r, 0.0, fill);
     if checked {
-        // Black tick that overflows the box a little, like the original's CheckedSmall picture.
+        // Black tick that overflows the box a little.
         let c = if enabled { Color32::BLACK } else { Color32::from_gray(120) };
         let pts = [pos2(r.left() + 2.0, r.center().y + 0.5), pos2(r.left() + 6.5, r.bottom() - 2.0), pos2(r.right() + 1.0, r.top() - 1.5)];
         painter.line_segment([pts[0], pts[1]], Stroke::new(3.0, c));
@@ -214,7 +214,7 @@ pub fn block_arrow(painter: &Painter, center: egui::Pos2, right: bool, color: Co
     painter.add(egui::Shape::convex_polygon(vec![pts[2], pts[3], pts[4]], color, Stroke::NONE));
 }
 
-/// A small square icon with a short label, standing in for the original's item pictures.
+/// A small square icon with a short label, used as an item picture.
 pub fn item_icon(painter: &Painter, rect: Rect, letter: &str, color: Color32) {
     painter.rect_filled(rect, CornerRadius::same(6), color);
     painter.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, Color32::from_black_alpha(60)), StrokeKind::Inside);
@@ -254,7 +254,7 @@ pub fn github_mark(p: &Painter, rect: Rect, fg: Color32, bg: Color32) {
     p.circle_filled(at(0.11, -0.10), s * 0.055, bg);
 }
 
-/// Numbered step bubble (the original's WelcomeStep pictures).
+/// Numbered step bubble.
 pub fn step_bubble(painter: &Painter, rect: Rect, n: u32) {
     painter.circle_filled(rect.center(), 11.5, Color32::WHITE);
     painter.text(rect.center(), Align2::CENTER_CENTER, n.to_string(), bold(15.0), BG);

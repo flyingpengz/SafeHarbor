@@ -1,4 +1,4 @@
-//! Remembered choices (the original keeps them in the [CONFIG] section of its settings file).
+//! Remembered choices, saved as JSON in the app's data folder.
 
 use crate::engine::{self, AfterJob, OnExists};
 use serde::{Deserialize, Serialize};

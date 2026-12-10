@@ -2,8 +2,8 @@
 //!
 //! These read only this computer's / this user's own stores — the Windows product key from the
 //! local registry, and the saved logins from this user's own browser profiles — and write them
-//! into a staging folder that the backup then copies. Nothing is sent anywhere. This is the same
-//! kind of "carry my logins and licence to a new PC" feature the original program offers.
+//! into a staging folder that the backup then copies. Nothing is sent anywhere. This is the usual
+//! "carry my logins and licence to a new PC" migration feature.
 
 use std::path::Path;
 

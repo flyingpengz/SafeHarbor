@@ -125,7 +125,7 @@ impl App {
                         idx += 1;
                     }
                     if *cat == Category::WebBrowsers {
-                        // The original's BrowsersParametersPanel.
+                        // Browser cache option card.
                         let r = cell(idx);
                         let resp = ui.allocate_rect(r, Sense::click());
                         ui.painter().rect_filled(r, 0.0, if resp.hovered() { CARD_HOVER } else { CARD });
@@ -153,7 +153,7 @@ impl App {
         let head = Rect::from_min_size(r.min, vec2(r.width(), 36.0));
         let resp = ui.allocate_rect(head, if found { Sense::click() } else { Sense::hover() });
         let painter = ui.painter().clone();
-        // Found items are blue cards; missing ones are grey (as in the original's Public data page).
+        // Found items are blue cards; missing ones are grey.
         let bg = if !found {
             TAB_INACTIVE
         } else if resp.hovered() {
@@ -405,7 +405,7 @@ impl App {
         let rows = self.summary_rows();
         ui.scope_builder(UiBuilder::new().max_rect(list.shrink(2.0)), |ui| {
             egui::ScrollArea::vertical().id_salt("summary").auto_shrink([false, false]).show(ui, |ui| {
-                // The original lists one item per 32-pixel row, each with a large icon.
+                // One item per 32-pixel row, each with a large icon.
                 for (icon, text, strong) in &rows {
                     let (row, _) = ui.allocate_exact_size(vec2(list.width() - 18.0, 32.0), Sense::hover());
                     let mut x = row.left() + 2.0;
@@ -634,7 +634,7 @@ impl App {
     }
 }
 
-/// Pale outline icon on the right of a card (the original uses light line pictures there).
+/// Pale outline icon on the right of a card.
 fn ghost_icon(painter: &egui::Painter, rect: Rect, letter: &str) {
     let c = Color32::from_white_alpha(200);
     painter.rect_stroke(rect.shrink(2.0), egui::CornerRadius::same(4), Stroke::new(2.0, c), StrokeKind::Inside);
