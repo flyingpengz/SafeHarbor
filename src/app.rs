@@ -32,10 +32,10 @@ impl Tab {
     pub const ALL: [Tab; 4] = [Tab::User, Tab::Public, Tab::Extra, Tab::Optional];
     pub fn label(self) -> &'static str {
         match self {
-            Tab::User => " User's data ",
-            Tab::Public => " Public data ",
-            Tab::Extra => " Extra files and folders ",
-            Tab::Optional => " Optional items ",
+            Tab::User => "User's data",
+            Tab::Public => "Public data",
+            Tab::Extra => "Extra files and folders",
+            Tab::Optional => "Optional items",
         }
     }
 }
@@ -106,6 +106,10 @@ pub struct App {
     pub update: crate::updater::Shared,
     /// The update notice was dismissed for this session.
     pub update_dismissed: bool,
+    /// The item path box currently being edited (user, item id); others show a shortened path.
+    pub editing_path: Option<(String, &'static str)>,
+    /// The last job started, so its failed files can be retried.
+    pub last_spec: Option<JobSpec>,
 }
 
 impl App {
@@ -128,6 +132,8 @@ impl App {
         App {
             update,
             update_dismissed: false,
+            editing_path: None,
+            last_spec: None,
             screen: Screen::Welcome,
             mode: Mode::Backup,
             is_admin: system::is_admin(),
@@ -264,8 +270,13 @@ impl App {
 
     pub fn item_found(&mut self, user: &str, item: &'static ItemDef) -> bool {
         if let Kind::Generated(_) = item.kind {
-            // Gathered from the running Windows for the signed-in user only.
-            return self.mode == Mode::Backup && self.can_gather(user);
+            match self.mode {
+                // Gathered from the running Windows for the signed-in user only.
+                Mode::Backup => return self.can_gather(user),
+                // In a restore it's found when the backup has it (checked below).
+                Mode::Restore => {}
+                Mode::Transfer => return false,
+            }
         }
         if let Kind::Report(_) = item.kind {
             return self.mode == Mode::Backup;
@@ -312,13 +323,13 @@ impl App {
                     return;
                 }
                 if self.backup_location.trim().is_empty() {
-                    self.modal = Some(Modal::Message("Please choose a valid backup location !".into()));
+                    self.modal = Some(Modal::Message("Please choose a valid backup location!".into()));
                     return;
                 }
             }
             Mode::Restore => {
                 if self.index.is_none() {
-                    self.modal = Some(Modal::Message("Please choose a valid backup location !".into()));
+                    self.modal = Some(Modal::Message("Please choose a valid backup location!".into()));
                     return;
                 }
                 if self.links.is_empty() {
@@ -375,7 +386,7 @@ impl App {
         let any_public = CATALOG.iter().any(|i| i.scope == Scope::Public && self.is_checked(i.id));
         let any_extra = !self.extra_folders.is_empty() || !self.extra_files.is_empty() || !self.wildcards.trim().is_empty();
         if !any_user && !any_public && !any_extra {
-            self.modal = Some(Modal::Message(if self.mode == Mode::Restore { "Please choose something to restore !".into() } else { "Please choose something to backup !".into() }));
+            self.modal = Some(Modal::Message(if self.mode == Mode::Restore { "Please choose something to restore!".into() } else { "Please choose something to back up!".into() }));
             return;
         }
         self.screen = Screen::Launch;
@@ -472,6 +483,8 @@ impl App {
         let mut tasks = Vec::new();
         // Wallpaper picture to apply at the end (only for the person signed in to this PC).
         let mut set_wallpaper: Option<PathBuf> = None;
+        // Restored settings to apply once copied (signed-in user only).
+        let mut apply_after: Vec<(items::Gen, PathBuf)> = Vec::new();
         let me = system::current_user();
         let mut entries = Vec::new();
         let date = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -604,8 +617,23 @@ impl App {
                                     .iter()
                                     .filter(|(s, _)| s == u)
                                     .map(|(_, t)| {
+                                        let profile = system::profile_root(&self.system_drive, t);
+                                        if let Some(Kind::Generated(g)) = def.map(|d| d.kind) {
+                                            // Saved settings (Wi-Fi, icon layout, keys...) go into Documents\SafeHarbor,
+                                            // and Wi-Fi and icon layout are put back automatically for the signed-in user.
+                                            let dir = PathBuf::from(items::resolve(&format!("{{P}}Documents\\SafeHarbor\\{}", entry.item), &profile, &self.system_drive));
+                                            if self.restore_to_original
+                                                && t.eq_ignore_ascii_case(&me)
+                                                && matches!(g, items::Gen::WifiKeys | items::Gen::DesktopLayout)
+                                            {
+                                                apply_after.push((g, dir.clone()));
+                                            }
+                                            if self.restore_to_original {
+                                                return dir;
+                                            }
+                                        }
                                         if self.restore_to_original {
-                                            PathBuf::from(items::resolve(&entry.template, &system::profile_root(&self.system_drive, t), &self.system_drive))
+                                            PathBuf::from(items::resolve(&entry.template, &profile, &self.system_drive))
                                         } else {
                                             PathBuf::from(self.restore_location.trim()).join(t).join(&entry.item).join(&leaf)
                                         }
@@ -708,12 +736,13 @@ impl App {
             backup_root: if self.mode == Mode::Backup { Some(backup_root) } else { None },
             index,
             set_wallpaper,
+            apply_after,
         }
     }
 
     pub fn start_job(&mut self, ctx: &egui::Context) {
         if self.mode == Mode::Restore && !self.restore_to_original && self.restore_location.trim().is_empty() {
-            self.modal = Some(Modal::Message("Please choose a valid backup location !".into()));
+            self.modal = Some(Modal::Message("Please choose a valid backup location!".into()));
             return;
         }
         let spec = self.build_spec();
@@ -733,9 +762,26 @@ impl App {
         self.settings.exclude_files_on = self.exclude_files_on;
         self.settings.save();
         let c = ctx.clone();
+        self.last_spec = Some(spec.clone());
         self.job = Some(engine::start(spec, move || c.request_repaint()));
         self.apply_to_all = false;
         self.screen = Screen::Job;
+    }
+
+    /// Run the last job again for just the files that failed.
+    pub fn retry_failed(&mut self, ctx: &egui::Context) {
+        let failed = match &self.job {
+            Some(j) => j.progress.lock().unwrap().failed.clone(),
+            None => return,
+        };
+        let Some(prev) = &self.last_spec else { return };
+        if failed.is_empty() {
+            return;
+        }
+        let spec = engine::retry_spec(prev, &failed);
+        let c = ctx.clone();
+        self.job = Some(engine::start(spec, move || c.request_repaint()));
+        self.apply_to_all = false;
     }
 }
 

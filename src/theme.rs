@@ -11,19 +11,31 @@ pub const ACCENT: Color32 = Color32::from_rgb(0x17, 0x9E, 0x8E);
 pub const ACCENT_DARK: Color32 = Color32::from_rgb(0x12, 0x86, 0x79);
 pub const STEP_BLUE: Color32 = Color32::from_rgb(0x3B, 0x82, 0xC4);
 pub const ROW_HOVER: Color32 = Color32::from_rgb(0xE8, 0xF2, 0xF3);
-pub const MUTED: Color32 = Color32::from_rgb(0x62, 0x72, 0x7B);
 pub const SUBTITLE: Color32 = Color32::from_rgb(0xCB, 0xE4, 0xEC);
 
 // Roles used by the pages.
 pub const BG: Color32 = HARBOR;
-pub const CARD: Color32 = Color32::from_rgb(0x93, 0xC3, 0xD4);
-pub const CARD_HOVER: Color32 = Color32::from_rgb(0xA3, 0xCD, 0xDB);
+/// Cards and panels: near-white surfaces on the harbor-blue background.
+pub const CARD: Color32 = Color32::from_rgb(0xF5, 0xF9, 0xFB);
+pub const CARD_HOVER: Color32 = Color32::WHITE;
+pub const CARD_BORDER: Color32 = Color32::from_rgb(0xD3, 0xE2, 0xE8);
+/// Text on cards.
+pub const INK: Color32 = Color32::from_rgb(0x15, 0x30, 0x3D);
+pub const INK_MUTED: Color32 = Color32::from_rgb(0x5B, 0x70, 0x7A);
+/// Path / input fields inside cards.
+pub const FIELD: Color32 = Color32::from_rgb(0xE8, 0xF0, 0xF3);
+pub const RADIUS: u8 = 8;
 pub const GRAD_TOP: Color32 = NAVY;
 pub const APP_TITLE: Color32 = Color32::WHITE;
 pub const JOB_TYPE: Color32 = SUBTITLE;
-pub const TAB_INACTIVE: Color32 = MUTED;
+pub const TAB_INACTIVE: Color32 = Color32::from_rgb(0x3A, 0x83, 0x9E);
 pub const TAB_INACTIVE_TEXT: Color32 = Color32::from_rgb(0xE8, 0xF2, 0xF3);
-pub const TAB_HOVER: Color32 = ACCENT;
+pub const TAB_HOVER: Color32 = Color32::from_rgb(0x4B, 0x92, 0xAB);
+/// Items that weren't found: a faint, see-through card.
+pub const GHOST: Color32 = Color32::from_rgb(0x2E, 0x7C, 0x98);
+pub const GHOST_TEXT: Color32 = Color32::from_rgb(0xB4, 0xD3, 0xDE);
+/// Amber for notices that need attention (admin rights).
+pub const AMBER: Color32 = Color32::from_rgb(0xF2, 0xB3, 0x3D);
 pub const SOFT_WHITE: Color32 = Color32::from_rgb(0xE5, 0xE5, 0xE5);
 pub const BUTTON: Color32 = Color32::from_rgb(0xFD, 0xFD, 0xFD);
 pub const BUTTON_HOVER: Color32 = ROW_HOVER;
@@ -63,6 +75,26 @@ pub fn logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     Some(tex)
 }
 
+/// GitHub's official mark (white), for the "SafeHarbor on GitHub" button.
+pub fn github_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let id = egui::Id::new("github_mark_texture");
+    if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(t);
+    }
+    let mut img = image::load_from_memory(include_bytes!("../assets/github-mark-white.png")).ok()?.to_rgba8();
+    // Use the mark's shape only, in white, whichever colour the file is (GitHub ships black and white versions).
+    for px in img.pixels_mut() {
+        px.0[0] = 255;
+        px.0[1] = 255;
+        px.0[2] = 255;
+    }
+    let size = [img.width() as usize, img.height() as usize];
+    let color = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+    let tex = ctx.load_texture("github_mark", color, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    Some(tex)
+}
+
 /// The window and taskbar icon.
 pub fn window_icon() -> Option<egui::IconData> {
     let img = image::load_from_memory(include_bytes!("../assets/safeharbor-64.png")).ok()?.to_rgba8();
@@ -77,8 +109,30 @@ pub fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("bold".into()))
 }
 
-pub fn italic(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("italic".into()))
+/// A rounded card/panel surface.
+pub fn panel(painter: &Painter, rect: Rect) {
+    painter.rect_filled(rect, CornerRadius::same(RADIUS), CARD);
+}
+
+/// Shorten a path from the left ("…\Microsoft\Windows\Themes") so its end stays visible.
+pub fn elide_left(painter: &Painter, text: &str, font_id: FontId, max_w: f32) -> String {
+    let width = |t: &str| painter.layout_no_wrap(t.to_string(), font_id.clone(), Color32::BLACK).size().x;
+    if width(text) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut lo, mut hi) = (1usize, chars.len());
+    // Find the smallest cut that fits.
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let t: String = std::iter::once('…').chain(chars[mid..].iter().copied()).collect();
+        if width(&t) <= max_w {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    std::iter::once('…').chain(chars[lo.min(chars.len())..].iter().copied()).collect()
 }
 
 pub fn rgb(c: [u8; 3]) -> Color32 {
@@ -114,7 +168,7 @@ pub fn button(ui: &mut Ui, rect: Rect, text: &str, size: f32, enabled: bool) -> 
     } else {
         BUTTON
     };
-    p.rect_filled(rect, CornerRadius::same(5), fill);
+    p.rect_filled(rect, CornerRadius::same(6), fill);
     let border = if !enabled {
         Color32::from_gray(0xCC)
     } else if hovered {
@@ -122,8 +176,8 @@ pub fn button(ui: &mut Ui, rect: Rect, text: &str, size: f32, enabled: bool) -> 
     } else {
         BUTTON_BORDER
     };
-    p.rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, border), StrokeKind::Inside);
-    let color = if enabled { Color32::BLACK } else { Color32::from_gray(160) };
+    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, border), StrokeKind::Inside);
+    let color = if enabled { INK } else { Color32::from_gray(160) };
     p.text(rect.center(), Align2::CENTER_CENTER, text, font(size), color);
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -137,31 +191,39 @@ pub fn button_primary(ui: &mut Ui, rect: Rect, text: &str, size: f32, enabled: b
     let hovered = enabled && resp.hovered();
     let p = ui.painter();
     let fill = if !enabled {
-        Color32::from_gray(0xC4)
+        lerp(BG, Color32::WHITE, 0.18)
     } else if hovered {
         ACCENT_DARK
     } else {
         ACCENT
     };
-    p.rect_filled(rect, CornerRadius::same(5), fill);
-    p.text(rect.center(), Align2::CENTER_CENTER, text, bold(size), Color32::WHITE);
+    p.rect_filled(rect, CornerRadius::same(6), fill);
+    let fg = if enabled { Color32::WHITE } else { lerp(BG, Color32::WHITE, 0.55) };
+    p.text(rect.center(), Align2::CENTER_CENTER, text, bold(size), fg);
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
 }
 
-/// A 19x20 picture check box.
+/// A check box drawn in a 19x20 slot: a rounded box that fills with the accent colour and
+/// shows a white tick when checked, so checked and unchecked boxes have the same shape.
 pub fn check_box(painter: &Painter, rect: Rect, checked: bool, enabled: bool) {
-    let r = Rect::from_min_size(rect.min, vec2(17.0, 17.0)).translate(vec2(1.0, 1.5));
-    let fill = if enabled { Color32::WHITE } else { Color32::from_gray(225) };
-    painter.rect_filled(r, 0.0, fill);
+    let r = Rect::from_min_size(rect.min, vec2(18.0, 18.0)).translate(vec2(0.5, 1.0));
+    let radius = CornerRadius::same(4);
     if checked {
-        // Black tick that overflows the box a little.
-        let c = if enabled { Color32::BLACK } else { Color32::from_gray(120) };
-        let pts = [pos2(r.left() + 2.0, r.center().y + 0.5), pos2(r.left() + 6.5, r.bottom() - 2.0), pos2(r.right() + 1.0, r.top() - 1.5)];
-        painter.line_segment([pts[0], pts[1]], Stroke::new(3.0, c));
-        painter.line_segment([pts[1], pts[2]], Stroke::new(3.0, c));
+        let fill = if enabled { ACCENT } else { Color32::from_gray(150) };
+        painter.rect_filled(r, radius, fill);
+        let s = Stroke::new(2.4, Color32::WHITE);
+        let a = pos2(r.left() + 4.2, r.center().y + 0.3);
+        let b = pos2(r.left() + 7.6, r.bottom() - 4.6);
+        let c = pos2(r.right() - 3.8, r.top() + 4.8);
+        painter.line_segment([a, b], s);
+        painter.line_segment([b, c], s);
+    } else {
+        let fill = if enabled { Color32::WHITE } else { Color32::from_gray(225) };
+        painter.rect_filled(r, radius, fill);
+        painter.rect_stroke(r, radius, Stroke::new(1.5, Color32::from_rgb(0x9C, 0xB2, 0xBC)), StrokeKind::Inside);
     }
 }
 
@@ -169,10 +231,10 @@ pub fn check_box(painter: &Painter, rect: Rect, checked: bool, enabled: bool) {
 pub fn folder_button(ui: &mut Ui, rect: Rect) -> Response {
     let resp = ui.allocate_rect(rect, Sense::click());
     let p = ui.painter();
-    let bg = if resp.hovered() { Color32::from_rgb(0xE5, 0xF1, 0xFB) } else { Color32::from_gray(0xF4) };
-    let b = Rect::from_center_size(rect.center(), vec2(rect.width().min(22.0), rect.height().min(20.0)));
-    p.rect_filled(b, CornerRadius::same(2), bg);
-    p.rect_stroke(b, CornerRadius::same(2), Stroke::new(1.0, Color32::from_gray(0xB0)), StrokeKind::Inside);
+    let b = Rect::from_center_size(rect.center(), vec2(rect.width().min(24.0), rect.height().min(22.0)));
+    if resp.hovered() {
+        p.rect_filled(b, CornerRadius::same(4), Color32::from_rgb(0xD6, 0xEC, 0xEA));
+    }
     let c = b.center();
     let body = Rect::from_center_size(c + vec2(0.0, 1.5), vec2(13.0, 8.5));
     p.rect_filled(Rect::from_min_size(body.min - vec2(0.0, 2.5), vec2(6.0, 3.0)), 1.0, Color32::from_rgb(0xC8, 0x9A, 0x1E));
@@ -184,36 +246,6 @@ pub fn folder_button(ui: &mut Ui, rect: Rect) -> Response {
     resp
 }
 
-/// Hard disk picture (grey or white body, platter and arm) used on the welcome buttons.
-pub fn hard_disk(painter: &Painter, rect: Rect, body: Color32, detail: Color32) {
-    painter.rect_filled(rect, CornerRadius::same(5), body);
-    let c = rect.center() + vec2(0.0, -rect.height() * 0.08);
-    let r = rect.width().min(rect.height()) * 0.3;
-    painter.circle_stroke(c, r, Stroke::new(3.0, detail));
-    painter.circle_filled(c, r * 0.28, detail);
-    let arm_end = pos2(rect.left() + rect.width() * 0.22, rect.bottom() - rect.height() * 0.12);
-    painter.line_segment([c + vec2(r * 0.2, r * 0.45), arm_end], Stroke::new(3.0, detail));
-    painter.circle_filled(arm_end, 2.5, detail);
-}
-
-/// Thick blue arrow pointing right (or left).
-pub fn block_arrow(painter: &Painter, center: egui::Pos2, right: bool, color: Color32) {
-    let d = if right { 1.0 } else { -1.0 };
-    let pts = vec![
-        center + vec2(-12.0 * d, -5.0),
-        center + vec2(1.0 * d, -5.0),
-        center + vec2(1.0 * d, -12.0),
-        center + vec2(14.0 * d, 0.0),
-        center + vec2(1.0 * d, 12.0),
-        center + vec2(1.0 * d, 5.0),
-        center + vec2(-12.0 * d, 5.0),
-    ];
-    painter.add(egui::Shape::closed_line(pts.clone(), Stroke::new(2.0, Color32::WHITE)));
-    // Two convex halves: the shaft and the head.
-    painter.add(egui::Shape::convex_polygon(vec![pts[0], pts[1], pts[5], pts[6]], color, Stroke::NONE));
-    painter.add(egui::Shape::convex_polygon(vec![pts[2], pts[3], pts[4]], color, Stroke::NONE));
-}
-
 /// A small square icon with a short label, used as an item picture.
 pub fn item_icon(painter: &Painter, rect: Rect, letter: &str, color: Color32) {
     painter.rect_filled(rect, CornerRadius::same(6), color);
@@ -222,36 +254,71 @@ pub fn item_icon(painter: &Painter, rect: Rect, letter: &str, color: Color32) {
     painter.text(rect.center(), Align2::CENTER_CENTER, letter, bold(size), Color32::WHITE);
 }
 
-/// The GitHub "Octocat" mark: a cat silhouette in `fg` with `bg`-coloured eyes, fitted to `rect`.
-pub fn github_mark(p: &Painter, rect: Rect, fg: Color32, bg: Color32) {
-    let s = rect.width().min(rect.height());
-    let c = rect.center() + vec2(0.0, s * 0.02);
-    let at = |dx: f32, dy: f32| c + vec2(dx, dy) * s;
-    // Ears.
-    for sign in [-1.0f32, 1.0] {
-        p.add(egui::Shape::convex_polygon(
-            vec![at(sign * 0.12, -0.28), at(sign * 0.30, -0.42), at(sign * 0.30, -0.16)],
-            fg,
-            Stroke::NONE,
-        ));
+/// Folder outline glyph (logs button).
+pub fn folder_glyph(p: &Painter, rect: Rect, col: Color32) {
+    let c = rect.center();
+    let s = Stroke::new(1.8, col);
+    let body = Rect::from_center_size(c + vec2(0.0, 1.5), vec2(17.0, 12.0));
+    p.rect_stroke(body, CornerRadius::same(2), s, StrokeKind::Middle);
+    p.line_segment([body.left_top() + vec2(0.5, 0.0), body.left_top() + vec2(0.5, -3.0)], s);
+    p.line_segment([body.left_top() + vec2(0.0, -3.0), body.left_top() + vec2(6.0, -3.0)], s);
+    p.line_segment([body.left_top() + vec2(6.0, -3.0), body.left_top() + vec2(8.0, 0.0)], s);
+}
+
+/// Circled "i" glyph (about button).
+pub fn info_glyph(p: &Painter, rect: Rect, col: Color32) {
+    let c = rect.center();
+    p.circle_stroke(c, 9.0, Stroke::new(1.8, col));
+    p.circle_filled(c + vec2(0.0, -4.2), 1.4, col);
+    p.line_segment([c + vec2(0.0, -1.0), c + vec2(0.0, 5.0)], Stroke::new(2.0, col));
+}
+
+/// Square-ish icon tile for the home screen choices: a coloured tile with a white drawing.
+pub fn mode_tile(p: &Painter, rect: Rect, mode: crate::engine::Mode) {
+    use crate::engine::Mode;
+    let fill = match mode {
+        Mode::Backup => STEP_BLUE,
+        Mode::Restore => ACCENT,
+        Mode::Transfer => Color32::from_rgb(0x7A, 0x5C, 0xC4),
+    };
+    p.rect_filled(rect, CornerRadius::same(12), fill);
+    let w = Color32::WHITE;
+    let s = Stroke::new(2.4, w);
+    let c = rect.center();
+    let arrow = |from: egui::Pos2, to: egui::Pos2| {
+        p.line_segment([from, to], Stroke::new(3.0, w));
+        let d = (to - from).normalized();
+        let n = vec2(-d.y, d.x);
+        p.add(egui::Shape::convex_polygon(vec![to + d * 3.0, to - d * 5.0 + n * 6.0, to - d * 5.0 - n * 6.0], w, Stroke::NONE));
+    };
+    match mode {
+        Mode::Backup | Mode::Restore => {
+            // A drive at the bottom, an arrow going into it (backup) or coming out (restore).
+            let drive = Rect::from_center_size(c + vec2(0.0, 10.0), vec2(30.0, 12.0));
+            p.rect_stroke(drive, CornerRadius::same(3), s, StrokeKind::Middle);
+            p.circle_filled(pos2(drive.right() - 6.0, drive.center().y), 2.0, w);
+            if mode == Mode::Backup {
+                arrow(c + vec2(0.0, -16.0), c + vec2(0.0, -1.0));
+            } else {
+                arrow(c + vec2(0.0, -1.0), c + vec2(0.0, -16.0));
+            }
+        }
+        Mode::Transfer => {
+            // Two people with an arrow from one to the other.
+            for (dx, filled) in [(-12.0f32, true), (12.0, false)] {
+                let hc = c + vec2(dx, -6.0);
+                let shoulders = Rect::from_center_size(c + vec2(dx, 9.0), vec2(16.0, 9.0));
+                if filled {
+                    p.circle_filled(hc, 5.0, w);
+                    p.rect_filled(shoulders, CornerRadius { nw: 7, ne: 7, sw: 1, se: 1 }, w);
+                } else {
+                    p.circle_stroke(hc, 4.4, s);
+                    p.rect_stroke(shoulders, CornerRadius { nw: 7, ne: 7, sw: 1, se: 1 }, s, StrokeKind::Middle);
+                }
+            }
+            arrow(c + vec2(-4.0, -16.5), c + vec2(5.0, -16.5));
+        }
     }
-    // Head.
-    p.circle_filled(at(0.0, -0.08), s * 0.30, fg);
-    p.rect_filled(Rect::from_min_max(at(-0.30, -0.08), at(0.30, 0.16)), CornerRadius::same(2), fg);
-    // Body and the little tail/leg flick.
-    p.add(egui::Shape::convex_polygon(
-        vec![at(-0.26, 0.10), at(0.26, 0.10), at(0.20, 0.40), at(-0.20, 0.40)],
-        fg,
-        Stroke::NONE,
-    ));
-    p.add(egui::Shape::convex_polygon(
-        vec![at(-0.20, 0.30), at(-0.34, 0.30), at(-0.34, 0.44), at(-0.22, 0.44)],
-        fg,
-        Stroke::NONE,
-    ));
-    // Eyes.
-    p.circle_filled(at(-0.11, -0.10), s * 0.055, bg);
-    p.circle_filled(at(0.11, -0.10), s * 0.055, bg);
 }
 
 /// Numbered step bubble.

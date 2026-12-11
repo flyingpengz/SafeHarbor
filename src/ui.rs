@@ -64,37 +64,24 @@ impl App {
         }
         painter.text(top.min + vec2(title_x, 21.0), Align2::LEFT_CENTER, APP_NAME, font(35.0), APP_TITLE);
         let w = full.width();
-        // Language (this version ships in English).
-        let globe = Rect::from_min_size(top.min + vec2(w - 304.0, 5.0), vec2(26.0, 26.0));
-        let gc = globe.center();
-        let ws = Stroke::new(1.4, GRAD_TOP);
-        painter.circle_filled(gc, 12.5, Color32::WHITE);
-        painter.line_segment([gc - vec2(12.0, 0.0), gc + vec2(12.0, 0.0)], ws);
-        painter.line_segment([gc - vec2(0.0, 12.0), gc + vec2(0.0, 12.0)], ws);
-        painter.add(egui::Shape::ellipse_stroke(gc, vec2(5.5, 12.0), ws));
-        let lang_rect = Rect::from_min_size(top.min + vec2(w - 279.0, 3.0), vec2(183.0, 29.0));
-        ui.scope_builder(UiBuilder::new().max_rect(lang_rect), |ui| {
-            let mut lang = "English".to_string();
-            ComboBox::from_id_salt("language").width(175.0).selected_text(egui::RichText::new("English").font(font(16.0))).show_ui(ui, |ui| {
-                ui.selectable_value(&mut lang, "English".to_string(), "English");
-            });
-        });
-        // GitHub, logs folder and about.
-        let icons = [
-            ("", w - 90.0, 0u8, Color32::from_rgb(0x24, 0x29, 0x2E)),
-            ("L", w - 63.0, 1, STEP_BLUE),
-            ("i", w - 38.0, 2, MUTED),
-        ];
-        for (letter, x, which, color) in icons {
-            let r = Rect::from_min_size(top.min + vec2(x, 7.0), vec2(22.0, 26.0));
+        // GitHub, logs folder and about: flat white glyph buttons.
+        for (i, which) in [0u8, 1, 2].into_iter().enumerate() {
+            let r = Rect::from_min_size(top.min + vec2(w - 108.0 + i as f32 * 34.0, 6.0), vec2(30.0, 30.0));
             let resp = ui.allocate_rect(r, Sense::click());
-            let fill = if resp.hovered() { theme::lerp(color, Color32::WHITE, 0.25) } else { color };
-            painter.rect_filled(r, CornerRadius::same(3), fill);
-            painter.rect_stroke(r, CornerRadius::same(3), Stroke::new(1.0, Color32::from_white_alpha(140)), StrokeKind::Inside);
-            if which == 0 {
-                theme::github_mark(&painter, r, Color32::WHITE, fill);
-            } else {
-                painter.text(r.center(), Align2::CENTER_CENTER, letter, theme::bold(15.0), Color32::WHITE);
+            if resp.hovered() {
+                painter.rect_filled(r, CornerRadius::same(6), Color32::from_white_alpha(40));
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            match which {
+                0 => {
+                    if let Some(tex) = theme::github_texture(ui.ctx()) {
+                        let [w, h] = tex.size();
+                        let fit = Rect::from_center_size(r.center(), vec2(20.0, 20.0 * h as f32 / w.max(1) as f32));
+                        painter.image(tex.id(), fit, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    }
+                }
+                1 => theme::folder_glyph(&painter, r, Color32::WHITE),
+                _ => theme::info_glyph(&painter, r, Color32::WHITE),
             }
             let resp = resp.on_hover_text(match which {
                 0 => "SafeHarbor on GitHub",
@@ -133,28 +120,31 @@ impl App {
 
     fn draw_tabs(&mut self, ui: &mut Ui, full: Rect, active: Tab) {
         let bar = Rect::from_min_size(pos2(full.left(), full.top() + TOP_H), vec2(full.width(), TAB_H));
-        ui.painter().rect_filled(bar, 0.0, CARD);
-        let mut x = bar.left() + 3.0;
+        let mut x = bar.left() + 4.0;
         for tab in Tab::ALL {
             if tab == Tab::Public && self.public_hidden() {
                 continue;
             }
-            let galley = ui.painter().layout_no_wrap(tab.label().to_string(), font(19.0), Color32::WHITE);
-            let r = Rect::from_min_size(pos2(x, bar.top() + 3.0), vec2(galley.size().x + 2.0, 25.0));
+            let galley = ui.painter().layout_no_wrap(tab.label().to_string(), font(17.0), Color32::WHITE);
+            let r = Rect::from_min_size(pos2(x, bar.top() + 1.0), vec2(galley.size().x + 24.0, 26.0));
             let resp = ui.allocate_rect(r, Sense::click());
             let (bg, fg) = if tab == active {
-                (BG, Color32::WHITE)
+                (CARD, INK)
             } else if resp.hovered() {
                 (TAB_HOVER, Color32::WHITE)
             } else {
                 (TAB_INACTIVE, TAB_INACTIVE_TEXT)
             };
-            ui.painter().rect_filled(r, 0.0, bg);
-            ui.painter().text(pos2(r.left() + 1.0, r.center().y), Align2::LEFT_CENTER, tab.label(), font(19.0), fg);
+            ui.painter().rect_filled(r, CornerRadius::same(13), bg);
+            let f = if tab == active { theme::bold(17.0) } else { font(17.0) };
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, tab.label(), f, fg);
+            if resp.hovered() && tab != active {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
             if resp.clicked() {
                 self.screen = Screen::Items(tab);
             }
-            x = r.right() + 4.0;
+            x = r.right() + 6.0;
         }
     }
 
@@ -162,7 +152,7 @@ impl App {
         let painter = ui.painter().clone();
         let cx = area.center().x;
         draw_watermark(&painter, area);
-        painter.text(pos2(cx, area.top() + 50.0), Align2::CENTER_CENTER, "What do you want to do ?", font(20.0), Color32::from_gray(0xE8));
+        painter.text(pos2(cx, area.top() + 48.0), Align2::CENTER_CENTER, "What do you want to do?", font(23.0), Color32::WHITE);
         // New version notice: a "Get SafeHarbor <version>" download link.
         let notice = match &*self.update.lock().unwrap() {
             updater::State::Available(a) if !self.update_dismissed => Some(format!("Get SafeHarbor {}", a.version)),
@@ -184,17 +174,26 @@ impl App {
                 self.modal = Some(Modal::Update);
             }
         }
-        let choices = [(Mode::Backup, 77.0), (Mode::Restore, 163.0), (Mode::Transfer, 249.0)];
-        for (mode, y) in choices {
-            let r = Rect::from_min_size(pos2(cx - 185.0, area.top() + y), vec2(370.0, 77.0));
+        let choices = [
+            (Mode::Backup, 80.0, "Copy a user's files and settings to a drive or folder"),
+            (Mode::Restore, 168.0, "Put a backup back onto this PC"),
+            (Mode::Transfer, 256.0, "Move files and settings from one user to another"),
+        ];
+        for (mode, y, blurb) in choices {
+            let r = Rect::from_min_size(pos2(cx - 215.0, area.top() + y), vec2(430.0, 78.0));
             let resp = ui.allocate_rect(r, Sense::click());
-            painter.rect_filled(r, CornerRadius::same(9), if resp.hovered() { CARD_HOVER } else { CARD });
+            painter.rect_filled(r, CornerRadius::same(12), if resp.hovered() { CARD_HOVER } else { CARD });
             if resp.hovered() {
-                painter.rect_stroke(r, CornerRadius::same(9), Stroke::new(1.5, Color32::WHITE), StrokeKind::Inside);
+                painter.rect_stroke(r, CornerRadius::same(12), Stroke::new(2.0, ACCENT), StrokeKind::Inside);
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            draw_mode_icon(&painter, Rect::from_min_size(r.min + vec2(6.0, 6.0), vec2(90.0, 64.0)), mode);
-            painter.text(pos2(r.left() + 104.0, r.center().y), Align2::LEFT_CENTER, mode.title(), font(16.0), Color32::BLACK);
+            theme::mode_tile(&painter, Rect::from_min_size(r.min + vec2(12.0, 11.0), vec2(56.0, 56.0)), mode);
+            painter.text(pos2(r.left() + 84.0, r.center().y - 11.0), Align2::LEFT_CENTER, mode.title(), theme::bold(19.0), INK);
+            painter.text(pos2(r.left() + 84.0, r.center().y + 13.0), Align2::LEFT_CENTER, blurb, font(14.5), INK_MUTED);
+            let chev = pos2(r.right() - 22.0, r.center().y);
+            let cs = Stroke::new(2.5, if resp.hovered() { ACCENT } else { Color32::from_rgb(0xA8, 0xBC, 0xC5) });
+            painter.line_segment([chev + vec2(-4.0, -7.0), chev + vec2(3.0, 0.0)], cs);
+            painter.line_segment([chev + vec2(3.0, 0.0), chev + vec2(-4.0, 7.0)], cs);
             if resp.clicked() {
                 self.set_mode(mode);
             }
@@ -203,14 +202,23 @@ impl App {
         if self.is_admin {
             return;
         }
-        let y = area.bottom() - 18.0;
-        let info = Rect::from_min_size(pos2(area.left() + 4.0, y - 12.0), vec2(24.0, 24.0));
-        painter.circle_filled(info.center(), 11.0, Color32::WHITE);
-        painter.text(info.center(), Align2::CENTER_CENTER, "i", theme::bold(15.0), BG);
-        let text = if self.is_admin { "Running as administrator" } else { "Not running as administrator. Click here to reload as administrator." };
-        let r = painter.text(pos2(area.left() + 31.0, y), Align2::LEFT_CENTER, text, theme::bold(16.0), Color32::WHITE);
+        // Amber pill: not running as administrator.
+        let text = "Not running as administrator. Click to restart as administrator.";
+        let galley = painter.layout_no_wrap(text.to_string(), theme::bold(15.0), INK);
+        let pill = Rect::from_center_size(pos2(cx, area.bottom() - 26.0), vec2(galley.size().x + 52.0, 32.0));
         if !self.is_admin {
-            let resp = ui.allocate_rect(r, Sense::click());
+            let resp = ui.allocate_rect(pill, Sense::click());
+            let fill = if resp.hovered() { theme::lerp(AMBER, Color32::WHITE, 0.2) } else { AMBER };
+            painter.rect_filled(pill, CornerRadius::same(16), fill);
+            // Shield with "!".
+            let sc = pos2(pill.left() + 20.0, pill.center().y);
+            painter.add(egui::Shape::convex_polygon(
+                vec![sc + vec2(-7.0, -8.0), sc + vec2(7.0, -8.0), sc + vec2(7.0, 1.0), sc + vec2(0.0, 9.0), sc + vec2(-7.0, 1.0)],
+                INK,
+                Stroke::NONE,
+            ));
+            painter.text(sc + vec2(0.0, -0.5), Align2::CENTER_CENTER, "!", theme::bold(12.0), AMBER);
+            painter.galley(pos2(pill.left() + 36.0, pill.center().y - galley.size().y / 2.0), galley, INK);
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -235,7 +243,7 @@ impl App {
             Mode::Backup => {
                 theme::step_bubble(&painter, Rect::from_min_size(o + vec2(4.0, 104.0), vec2(25.0, 23.0)), step);
                 step += 1;
-                self.draw_users(ui, Rect::from_min_size(o + vec2(32.0, 104.0), vec2(386.0, 186.0)));
+                self.draw_users(ui, Rect::from_min_size(o + vec2(32.0, 104.0), vec2(panel_w, 186.0)));
                 theme::step_bubble(&painter, Rect::from_min_size(o + vec2(4.0, 296.0), vec2(25.0, 23.0)), step);
                 self.draw_backup_path(ui, Rect::from_min_size(o + vec2(32.0, 296.0), vec2(panel_w, 95.0)), true);
             }
@@ -266,8 +274,8 @@ impl App {
 
     fn draw_source_system(&mut self, ui: &mut Ui, p: Rect) {
         let painter = ui.painter().clone();
-        painter.rect_filled(p, 0.0, CARD);
-        painter.text(p.min + vec2(4.0, 13.0), Align2::LEFT_CENTER, "Select source hard drive :", font(18.0), Color32::BLACK);
+        theme::panel(&painter, p.expand2(vec2(0.0, 2.0)));
+        painter.text(p.min + vec2(8.0, 13.0), Align2::LEFT_CENTER, "Source drive:", font(17.0), INK);
         draw_drive_icon(&painter, Rect::from_min_size(p.min + vec2(4.0, 28.0), vec2(26.0, 26.0)));
         let drives = self.drives.clone();
         let mut chosen = self.source_drive.clone();
@@ -285,7 +293,7 @@ impl App {
             self.reset_job_state();
         }
         let wx = (p.width() / 2.0 + 10.0).max(392.0);
-        painter.text(p.min + vec2(wx, 13.0), Align2::LEFT_CENTER, "Or select windows directory :", font(18.0), Color32::BLACK);
+        painter.text(p.min + vec2(wx, 13.0), Align2::LEFT_CENTER, "Or browse to a Windows folder:", font(17.0), INK);
         draw_windows_icon(&painter, Rect::from_min_size(p.min + vec2(wx, 28.0), vec2(26.0, 26.0)));
         let edit = Rect::from_min_size(p.min + vec2(wx + 32.0, 27.0), vec2(p.width() - wx - 40.0, 28.0));
         let mut shown = self.windows_dir.clone();
@@ -305,29 +313,34 @@ impl App {
 
     fn draw_users(&mut self, ui: &mut Ui, p: Rect) {
         let painter = ui.painter().clone();
-        painter.rect_filled(p, 0.0, CARD);
-        draw_user_icon(&painter, Rect::from_min_size(p.min + vec2(4.0, 4.0), vec2(26.0, 23.0)));
-        painter.text(p.min + vec2(36.0, 16.0), Align2::LEFT_CENTER, "Source user profile :", font(18.0), Color32::BLACK);
-        let list = Rect::from_min_size(p.min + vec2(4.0, 32.0), vec2(368.0, p.height() - 38.0));
-        painter.rect_filled(list, 0.0, Color32::WHITE);
+        theme::panel(&painter, p);
+        draw_user_icon(&painter, Rect::from_min_size(p.min + vec2(6.0, 4.0), vec2(26.0, 23.0)));
+        painter.text(p.min + vec2(38.0, 16.0), Align2::LEFT_CENTER, "User profiles to back up:", font(17.0), INK);
+        let list = Rect::from_min_size(p.min + vec2(6.0, 32.0), vec2(p.width() - 12.0, p.height() - 38.0));
+        painter.rect_filled(list, egui::CornerRadius::same(5), Color32::WHITE);
+        painter.rect_stroke(list, egui::CornerRadius::same(5), Stroke::new(1.0, CARD_BORDER), StrokeKind::Inside);
         let me = system::current_user();
         let same = self.source_drive.eq_ignore_ascii_case(&self.system_drive);
         let profiles = self.profiles.clone();
         let mut toggled: Option<usize> = None;
         let checked = self.user_checked.clone();
-        ui.scope_builder(UiBuilder::new().max_rect(list.shrink(2.0)), |ui| {
+        ui.scope_builder(UiBuilder::new().max_rect(list.shrink(3.0)), |ui| {
             egui::ScrollArea::vertical().id_salt("users").auto_shrink([false, false]).show(ui, |ui| {
                 if profiles.is_empty() {
                     ui.label(egui::RichText::new("No user profile found on this drive").color(Color32::GRAY));
                 }
                 for (i, name) in profiles.iter().enumerate() {
-                    let (row, resp) = ui.allocate_exact_size(vec2(list.width() - 18.0, 22.0), Sense::click());
+                    let (row, resp) = ui.allocate_exact_size(vec2(list.width() - 18.0, 26.0), Sense::click());
                     if resp.hovered() {
-                        ui.painter().rect_filled(row, 0.0, ROW_HOVER);
+                        ui.painter().rect_filled(row, egui::CornerRadius::same(4), ROW_HOVER);
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
-                    theme::check_box(ui.painter(), Rect::from_min_size(row.min + vec2(2.0, 1.0), vec2(19.0, 20.0)), checked[i], true);
-                    let label = if same && name.eq_ignore_ascii_case(&me) { format!("{}  (Current user)", name) } else { name.clone() };
-                    ui.painter().text(row.min + vec2(26.0, 11.0), Align2::LEFT_CENTER, label, font(16.0), Color32::BLACK);
+                    theme::check_box(ui.painter(), Rect::from_min_size(row.min + vec2(4.0, 3.0), vec2(19.0, 20.0)), checked[i], true);
+                    ui.painter().text(row.min + vec2(30.0, 13.0), Align2::LEFT_CENTER, name, font(16.0), INK);
+                    if same && name.eq_ignore_ascii_case(&me) {
+                        let w = ui.painter().layout_no_wrap(name.clone(), font(16.0), INK).size().x;
+                        ui.painter().text(row.min + vec2(38.0 + w, 13.0), Align2::LEFT_CENTER, "signed in now", font(13.5), INK_MUTED);
+                    }
                     if resp.clicked() {
                         toggled = Some(i);
                     }
@@ -342,20 +355,20 @@ impl App {
 
     fn draw_backup_path(&mut self, ui: &mut Ui, p: Rect, backup: bool) {
         let painter = ui.painter().clone();
-        painter.rect_filled(p, 0.0, CARD);
-        let label = if backup { "Backup location :" } else { "Select your backup folder :" };
-        painter.text(p.min + vec2(4.0, 13.0), Align2::LEFT_CENTER, label, font(18.0), Color32::BLACK);
+        theme::panel(&painter, p);
+        let label = if backup { "Save the backup in:" } else { "Backup folder:" };
+        painter.text(p.min + vec2(8.0, 13.0), Align2::LEFT_CENTER, label, font(17.0), INK);
         let valid = if backup { !self.backup_location.trim().is_empty() && Path::new(self.backup_location.trim()).exists() } else { self.index.is_some() };
         let sc = p.min + vec2(16.0, 44.0);
-        painter.circle_filled(sc, 12.5, Color32::WHITE);
+        painter.circle_filled(sc, 11.0, if valid { ACCENT } else { ERR });
         if valid {
-            let s = Stroke::new(2.8, ACCENT);
+            let s = Stroke::new(2.6, Color32::WHITE);
             painter.line_segment([sc + vec2(-6.0, 0.5), sc + vec2(-1.5, 5.0)], s);
             painter.line_segment([sc + vec2(-1.5, 5.0), sc + vec2(6.5, -5.0)], s);
         } else {
-            let s = Stroke::new(2.8, BAD);
-            painter.line_segment([sc + vec2(-5.0, -5.0), sc + vec2(5.0, 5.0)], s);
-            painter.line_segment([sc + vec2(5.0, -5.0), sc + vec2(-5.0, 5.0)], s);
+            let s = Stroke::new(2.6, Color32::WHITE);
+            painter.line_segment([sc + vec2(-4.0, -4.0), sc + vec2(4.0, 4.0)], s);
+            painter.line_segment([sc + vec2(4.0, -4.0), sc + vec2(-4.0, 4.0)], s);
         }
         let edit = Rect::from_min_size(p.min + vec2(34.0, 30.0), vec2(p.width() - 42.0, 28.0));
         let before = self.backup_location.clone();
@@ -377,8 +390,8 @@ impl App {
         if backup {
             let cb = Rect::from_min_size(p.min + vec2(8.0, 65.0), vec2(200.0, 25.0));
             let resp = ui.allocate_rect(cb, Sense::click());
-            theme::check_box(&painter, Rect::from_min_size(cb.min, vec2(19.0, 20.0)), self.use_subfolder, true);
-            painter.text(p.min + vec2(30.0, 77.0), Align2::LEFT_CENTER, "Backup in subfolder : \"", font(18.0), Color32::BLACK);
+            theme::check_box(&painter, Rect::from_min_size(cb.min + vec2(0.0, 2.0), vec2(19.0, 20.0)), self.use_subfolder, true);
+            painter.text(p.min + vec2(34.0, 77.0), Align2::LEFT_CENTER, "In a subfolder named", font(17.0), INK);
             if resp.clicked() {
                 self.use_subfolder = !self.use_subfolder;
             }
@@ -394,7 +407,7 @@ impl App {
                 });
             });
             self.subfolder_pattern = pattern;
-            painter.text(pos2(combo.right() + 4.0, p.top() + 77.0), Align2::LEFT_CENTER, "\\#PROFILENAME#\"", font(18.0), Color32::BLACK);
+            painter.text(pos2(combo.right() + 4.0, p.top() + 77.0), Align2::LEFT_CENTER, "\\#PROFILENAME#", font(16.0), INK_MUTED);
         } else if !self.backups_found.is_empty() {
             let found = self.backups_found.clone();
             let current = self.index.as_ref().map(|(d, _)| d.clone());
@@ -415,24 +428,24 @@ impl App {
                 self.reset_job_state();
             }
         } else if !self.backup_location.trim().is_empty() {
-            painter.text(p.min + vec2(300.0, 13.0), Align2::LEFT_CENTER, "No backup found in this folder", font(16.0), Color32::from_rgb(0x80, 0, 0));
+            painter.text(p.min + vec2(300.0, 13.0), Align2::LEFT_CENTER, "No backup found in this folder", font(16.0), ERR);
         }
     }
 
     fn draw_links(&mut self, ui: &mut Ui, o: Pos2, panel_w: f32, bottom: f32) {
         let painter = ui.painter().clone();
         let p = Rect::from_min_size(o + vec2(32.0, 104.0), vec2(panel_w, 70.0));
-        painter.rect_filled(p, 0.0, CARD);
+        theme::panel(&painter, p);
         let half = panel_w / 2.0;
         let letter = |c: Pos2, l: &str| {
-            painter.circle_filled(c, 10.5, Color32::WHITE);
-            painter.text(c, Align2::CENTER_CENTER, l, theme::bold(14.0), CARD);
+            painter.circle_filled(c, 10.5, STEP_BLUE);
+            painter.text(c, Align2::CENTER_CENTER, l, theme::bold(13.0), Color32::WHITE);
         };
-        letter(p.min + vec2(16.0, 18.0), "A");
-        let src_title = if self.mode == Mode::Restore { "Backup user profile :" } else { "Source user profile :" };
-        painter.text(p.min + vec2(40.0, 18.0), Align2::LEFT_CENTER, src_title, font(18.0), Color32::BLACK);
-        letter(p.min + vec2(half + 15.0, 18.0), "B");
-        painter.text(p.min + vec2(half + 39.0, 18.0), Align2::LEFT_CENTER, "Target user profile :", font(18.0), Color32::BLACK);
+        letter(p.min + vec2(18.0, 18.0), "A");
+        let src_title = if self.mode == Mode::Restore { "User in the backup:" } else { "Copy from user:" };
+        painter.text(p.min + vec2(36.0, 18.0), Align2::LEFT_CENTER, src_title, font(17.0), INK);
+        letter(p.min + vec2(half + 14.0, 18.0), "B");
+        painter.text(p.min + vec2(half + 32.0, 18.0), Align2::LEFT_CENTER, "To user on this PC:", font(17.0), INK);
         let sources = self.link_sources();
         let targets = self.local_profiles.clone();
         if self.link_src >= sources.len() {
@@ -441,31 +454,31 @@ impl App {
         if self.link_dst >= targets.len() {
             self.link_dst = 0;
         }
-        let mut new_link = false;
         let mut link_src = self.link_src;
         let mut link_dst = self.link_dst;
-        ui.scope_builder(UiBuilder::new().max_rect(Rect::from_min_size(p.min + vec2(2.0, 34.0), vec2(half - 12.0, 29.0))), |ui| {
+        ui.scope_builder(UiBuilder::new().max_rect(Rect::from_min_size(p.min + vec2(8.0, 34.0), vec2(half - 22.0, 29.0))), |ui| {
             let shown = sources.get(link_src).cloned().unwrap_or_default();
-            ComboBox::from_id_salt("link_src").width(half - 20.0).selected_text(egui::RichText::new(shown).font(font(16.0))).show_ui(ui, |ui| {
+            ComboBox::from_id_salt("link_src").width(half - 30.0).selected_text(egui::RichText::new(shown).font(font(16.0))).show_ui(ui, |ui| {
                 for (i, s) in sources.iter().enumerate() {
                     ui.selectable_value(&mut link_src, i, s);
                 }
             });
         });
-        // Choosing the target user links the two accounts.
-        ui.scope_builder(UiBuilder::new().max_rect(Rect::from_min_size(p.min + vec2(half + 2.0, 34.0), vec2(half - 8.0, 29.0))), |ui| {
+        ui.scope_builder(UiBuilder::new().max_rect(Rect::from_min_size(p.min + vec2(half + 4.0, 34.0), vec2(half - 56.0, 29.0))), |ui| {
             let shown = targets.get(link_dst).cloned().unwrap_or_default();
-            ComboBox::from_id_salt("link_dst").width(half - 16.0).selected_text(egui::RichText::new(shown).font(font(16.0))).show_ui(ui, |ui| {
+            ComboBox::from_id_salt("link_dst").width(half - 64.0).selected_text(egui::RichText::new(shown).font(font(16.0))).show_ui(ui, |ui| {
                 for (i, s) in targets.iter().enumerate() {
-                    if ui.selectable_value(&mut link_dst, i, s).clicked() {
-                        new_link = true;
-                    }
+                    ui.selectable_value(&mut link_dst, i, s);
                 }
             });
         });
+        // Choosing a target user, or clicking "+", links the two accounts.
+        let target_changed = link_dst != self.link_dst;
         self.link_src = link_src;
         self.link_dst = link_dst;
-        if new_link {
+        let add = Rect::from_min_size(pos2(p.right() - 42.0, p.top() + 33.0), vec2(30.0, 30.0));
+        let add_clicked = theme::plus_minus(ui, add, true, !sources.is_empty() && !targets.is_empty()).on_hover_text("Link these two users").clicked();
+        if target_changed || add_clicked {
             if let (Some(s), Some(t)) = (sources.get(self.link_src), targets.get(self.link_dst)) {
                 if !self.links.iter().any(|(a, b)| a == s && b == t) {
                     self.links.push((s.clone(), t.clone()));
@@ -474,24 +487,28 @@ impl App {
             }
         }
 
-        // Transfer summary: from y=180 down to just above the buttons.
+        // Summary of links: from y=180 down to just above the buttons.
         let sp = Rect::from_min_max(o + vec2(32.0, 180.0), pos2(o.x + 32.0 + panel_w, bottom - 8.0));
         theme::step_bubble(&painter, Rect::from_min_size(o + vec2(4.0, 180.0), vec2(25.0, 23.0)), 3);
-        painter.rect_filled(sp, 0.0, CARD);
-        let title = if self.mode == Mode::Restore { "Restore summary :" } else { "Transfer summary :" };
-        painter.text(sp.min + vec2(6.0, 18.0), Align2::LEFT_CENTER, title, font(18.0), Color32::BLACK);
-        painter.text(sp.min + vec2(6.0, 41.0), Align2::LEFT_CENTER, "Click \"-\" or hit Del key to remove selected link", theme::italic(16.0), Color32::BLACK);
-        let list = Rect::from_min_max(sp.min + vec2(4.0, 54.0), pos2(sp.right() - 8.0, sp.bottom() - 40.0));
-        let rows: Vec<String> = self.links.iter().map(|(s, t)| format!("{}  =>  {}", s, t)).collect();
+        theme::panel(&painter, sp);
+        let title = if self.mode == Mode::Restore { "What gets restored where:" } else { "What gets transferred where:" };
+        painter.text(sp.min + vec2(8.0, 16.0), Align2::LEFT_CENTER, title, font(17.0), INK);
+        painter.text(
+            sp.min + vec2(8.0, 38.0),
+            Align2::LEFT_CENTER,
+            "Pick a user on each side and click +. Select a line and click \u{2212} (or press Delete) to remove it.",
+            font(14.0),
+            INK_MUTED,
+        );
+        let list = Rect::from_min_max(sp.min + vec2(8.0, 52.0), pos2(sp.right() - 50.0, sp.bottom() - 8.0));
+        let rows: Vec<String> = self.links.iter().map(|(s, t)| format!("{}  \u{2192}  {}", s, t)).collect();
         let mut sel = self.selected_link;
         draw_string_list(ui, list, &rows, &mut sel, "links");
         self.selected_link = sel;
         let del_key = ui.input(|i| i.key_pressed(egui::Key::Delete));
-        let rm = Rect::from_min_size(pos2(sp.center().x - 20.0, list.bottom() + 9.0), vec2(40.0, 22.0));
-        let rm_resp = ui.allocate_rect(rm, Sense::click());
-        let rm_col = if rm_resp.hovered() { Color32::from_gray(0xF0) } else { Color32::WHITE };
-        painter.rect_stroke(Rect::from_center_size(rm.center(), vec2(38.0, 14.0)), 0.0, Stroke::new(3.0, rm_col), StrokeKind::Inside);
-        if (rm_resp.on_hover_text("Remove selected link").clicked() || del_key) && self.selected_link.is_some() {
+        let rm = Rect::from_min_size(pos2(list.right() + 9.0, list.top() + 2.0), vec2(30.0, 30.0));
+        let rm_clicked = theme::plus_minus(ui, rm, false, self.selected_link.is_some()).on_hover_text("Remove the selected line").clicked();
+        if (rm_clicked || del_key) && self.selected_link.is_some() {
             let i = self.selected_link.take().unwrap();
             if i < self.links.len() {
                 self.links.remove(i);
@@ -621,22 +638,27 @@ fn update_section(ui: &mut Ui, state: &updater::State, job_running: bool, check:
 
 /// White, borderless text box frame for the flat path edits.
 pub fn white_frame() -> egui::Frame {
-    egui::Frame::NONE.fill(Color32::WHITE).inner_margin(egui::Margin { left: 6, right: 32, top: 4, bottom: 4 })
+    egui::Frame::NONE
+        .fill(Color32::WHITE)
+        .stroke(Stroke::new(1.0, CARD_BORDER))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(egui::Margin { left: 6, right: 32, top: 4, bottom: 4 })
 }
 
 pub fn draw_string_list(ui: &mut Ui, rect: Rect, items: &[String], selected: &mut Option<usize>, id: &str) {
-    ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
+    ui.painter().rect_filled(rect, CornerRadius::same(5), Color32::WHITE);
+    ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, CARD_BORDER), StrokeKind::Inside);
     ui.scope_builder(UiBuilder::new().max_rect(rect.shrink(2.0)), |ui| {
         egui::ScrollArea::vertical().id_salt(id.to_string()).auto_shrink([false, false]).show(ui, |ui| {
             for (i, s) in items.iter().enumerate() {
                 let (row, resp) = ui.allocate_exact_size(vec2(rect.width() - 18.0, 21.0), Sense::click());
                 let sel = *selected == Some(i);
                 if sel {
-                    ui.painter().rect_filled(row, 0.0, ACCENT_DARK);
+                    ui.painter().rect_filled(row, CornerRadius::same(4), ACCENT_DARK);
                 } else if resp.hovered() {
-                    ui.painter().rect_filled(row, 0.0, ROW_HOVER);
+                    ui.painter().rect_filled(row, CornerRadius::same(4), ROW_HOVER);
                 }
-                ui.painter().text(row.min + vec2(4.0, 10.5), Align2::LEFT_CENTER, s, font(15.0), if sel { Color32::WHITE } else { Color32::BLACK });
+                ui.painter().text(row.min + vec2(4.0, 10.5), Align2::LEFT_CENTER, s, font(15.0), if sel { Color32::WHITE } else { INK });
                 if resp.clicked() {
                     *selected = Some(i);
                 }
@@ -653,31 +675,6 @@ fn backup_label(p: &Path) -> String {
     match BackupIndex::load(&engine::index_file(p)) {
         Some(i) => format!("{} - {} ({})", i.computer, i.date, p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()),
         None => p.display().to_string(),
-    }
-}
-
-fn draw_mode_icon(p: &egui::Painter, r: Rect, mode: Mode) {
-    let grey = Color32::from_gray(0x6A);
-    let blue = ACCENT;
-    let disk_rect = Rect::from_min_size(r.min, vec2(62.0, 64.0));
-    match mode {
-        Mode::Backup => {
-            theme::hard_disk(p, disk_rect, grey, Color32::from_gray(0xD8));
-            theme::block_arrow(p, pos2(disk_rect.right() + 2.0, disk_rect.bottom() - 16.0), true, blue);
-        }
-        Mode::Restore => {
-            theme::hard_disk(p, disk_rect, Color32::WHITE, grey);
-            theme::block_arrow(p, pos2(disk_rect.right() + 2.0, disk_rect.bottom() - 16.0), false, blue);
-        }
-        Mode::Transfer => {
-            let second = Rect::from_min_size(r.min + vec2(44.0, 0.0), vec2(46.0, 64.0));
-            p.rect_filled(second, CornerRadius::same(5), Color32::WHITE);
-            let c = second.center() + vec2(4.0, -5.0);
-            p.circle_stroke(c, 13.0, Stroke::new(3.0, grey));
-            p.circle_filled(c, 3.5, grey);
-            theme::hard_disk(p, disk_rect, grey, Color32::from_gray(0xD8));
-            theme::block_arrow(p, pos2(disk_rect.right() + 2.0, disk_rect.bottom() - 16.0), true, blue);
-        }
     }
 }
 
@@ -790,15 +787,19 @@ pub fn style(ctx: &egui::Context) {
         let v = &mut s.visuals;
         v.widgets.inactive.bg_fill = Color32::WHITE;
         v.widgets.inactive.weak_bg_fill = Color32::WHITE;
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_gray(122));
-        v.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::BLACK);
-        v.widgets.inactive.corner_radius = CornerRadius::ZERO;
-        v.widgets.hovered.corner_radius = CornerRadius::ZERO;
-        v.widgets.active.corner_radius = CornerRadius::ZERO;
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0xB5, 0xC7, 0xCF));
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0, INK);
+        v.widgets.inactive.corner_radius = CornerRadius::same(5);
+        v.widgets.hovered.corner_radius = CornerRadius::same(5);
+        v.widgets.active.corner_radius = CornerRadius::same(5);
+        v.widgets.open.corner_radius = CornerRadius::same(5);
         v.widgets.hovered.weak_bg_fill = Color32::WHITE;
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x00, 0x78, 0xD7));
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, INK);
+        v.window_corner_radius = CornerRadius::same(10);
+        v.menu_corner_radius = CornerRadius::same(6);
         v.extreme_bg_color = Color32::WHITE;
-        v.selection.bg_fill = Color32::from_rgb(0x00, 0x78, 0xD7);
+        v.selection.bg_fill = ACCENT;
         v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
     });
 }

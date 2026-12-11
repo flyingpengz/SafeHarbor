@@ -50,7 +50,7 @@ pub enum Mode {
 impl Mode {
     pub fn title(self) -> &'static str {
         match self {
-            Mode::Backup => "Backup data",
+            Mode::Backup => "Back up data",
             Mode::Restore => "Restore data",
             Mode::Transfer => "Transfer data",
         }
@@ -99,8 +99,8 @@ impl AfterJob {
     pub fn label(self) -> &'static str {
         match self {
             AfterJob::Nothing => "Do nothing when finished",
-            AfterJob::Sound => "Play sound when finished",
-            AfterJob::Shutdown => "Shutdown computer when finished",
+            AfterJob::Sound => "Play a sound when finished",
+            AfterJob::Shutdown => "Shut down the computer when finished",
             AfterJob::Quit => "Quit when finished",
         }
     }
@@ -198,6 +198,8 @@ pub struct JobSpec {
     /// Restore/transfer: a wallpaper picture to set as the signed-in user's desktop background
     /// once everything is copied.
     pub set_wallpaper: Option<PathBuf>,
+    /// Restore: saved settings to put back once their folder is copied (Wi-Fi networks, icon layout).
+    pub apply_after: Vec<(Gen, PathBuf)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -257,6 +259,8 @@ pub struct Progress {
     pub prompt: Option<Prompt>,
     pub log_file: Option<PathBuf>,
     pub quit_requested: bool,
+    /// Files that could not be copied (or didn't match the original afterwards): label, source, target.
+    pub failed: Vec<(String, PathBuf, PathBuf)>,
 }
 
 impl Default for Progress {
@@ -277,6 +281,7 @@ impl Default for Progress {
             prompt: None,
             log_file: None,
             quit_requested: false,
+            failed: Vec::new(),
         }
     }
 }
@@ -443,7 +448,7 @@ fn run(spec: JobSpec, ctx: &mut Ctx) {
         match &task.source {
             Source::Dir { path, patterns, browser } => {
                 if !path.is_dir() {
-                    ctx.log(Level::Warning, format!("{} : Not found \"{}\"", task.label, path.display()));
+                    ctx.log(Level::Warning, format!("{}: Not found \"{}\"", task.label, path.display()));
                     continue;
                 }
                 let mut files = Vec::new();
@@ -456,24 +461,24 @@ fn run(spec: JobSpec, ctx: &mut Ctx) {
             }
             Source::File(path) => match fs::metadata(path) {
                 Ok(m) if m.is_file() => jobs.push(FileJob { src: path.clone(), dst: task.target.clone(), size: m.len(), label_idx: ti }),
-                _ => ctx.log(Level::Warning, format!("{} : Not found \"{}\"", task.label, path.display())),
+                _ => ctx.log(Level::Warning, format!("{}: Not found \"{}\"", task.label, path.display())),
             },
             Source::Report(r) => reports.push((ti, *r, task.target.clone())),
             Source::Generated(g) => {
-                ctx.log(Level::Info, format!("{} : gathering from this machine", task.label));
+                ctx.log(Level::Info, format!("{}: gathering from this machine", task.label));
                 match system::gather(*g) {
                     Ok(staging) => {
                         let mut files = Vec::new();
                         walk(&staging, Path::new(""), &spec, false, &None, &mut files, &ctx.cancel);
                         if files.is_empty() {
-                            ctx.log(Level::Warning, format!("{} : nothing to save", task.label));
+                            ctx.log(Level::Warning, format!("{}: nothing to save", task.label));
                         }
                         for (src, rel, size) in files {
                             jobs.push(FileJob { src, dst: task.target.join(&rel), size, label_idx: ti });
                         }
                         dir_pairs.push((staging, task.target.clone()));
                     }
-                    Err(e) => ctx.log(Level::Error, format!("{} : {}", task.label, e)),
+                    Err(e) => ctx.log(Level::Error, format!("{}: {}", task.label, e)),
                 }
             }
         }
@@ -485,13 +490,13 @@ fn run(spec: JobSpec, ctx: &mut Ctx) {
         p.total_bytes = total_bytes;
         p.phase = Phase::Copying;
     }
-    ctx.log(Level::Info, format!("Total files to copy : {} ({})", jobs.len(), system::human_size(total_bytes)));
+    ctx.log(Level::Info, format!("Total files to copy: {} ({})", jobs.len(), system::human_size(total_bytes)));
 
     // 2. Free space check ("Get total size before copy").
     if spec.check_size && !ctx.cancelled() {
         if let Some(first) = jobs.first() {
             if let Some(free) = system::free_space(&first.dst) {
-                ctx.log(Level::Info, format!("Free : {}", system::human_size(free)));
+                ctx.log(Level::Info, format!("Free: {}", system::human_size(free)));
                 if free < total_bytes {
                     ctx.log(Level::Error, format!("Not enough free space on target drive ({} needed, {} free)", system::human_size(total_bytes), system::human_size(free)));
                     if let Answer::Cancel = ctx.ask(Prompt::DriveLost {
@@ -514,7 +519,7 @@ fn run(spec: JobSpec, ctx: &mut Ctx) {
             for (path, _, _) in existing {
                 if !wanted.contains(&path.to_string_lossy().to_lowercase()) {
                     match fs::remove_file(&path) {
-                        Ok(_) => ctx.log(Level::Info, format!("{} : Deleting file \"{}\"", spec.tasks[*ti].label, path.display())),
+                        Ok(_) => ctx.log(Level::Info, format!("{}: Deleting file \"{}\"", spec.tasks[*ti].label, path.display())),
                         Err(e) => ctx.log(Level::Warning, format!("Could not remove existing file \"{}\" ({})", path.display(), e)),
                     }
                 }
@@ -563,11 +568,11 @@ fn run(spec: JobSpec, ctx: &mut Ctx) {
                     let _ = fs::create_dir_all(parent);
                 }
                 match fs::write(target, text) {
-                    Ok(_) => ctx.log(Level::Ok, format!("{} : Done \"{}\"", label, target.display())),
-                    Err(e) => ctx.log(Level::Error, format!("{} : Unable to create \"{}\" ({})", label, target.display(), e)),
+                    Ok(_) => ctx.log(Level::Ok, format!("{}: Done \"{}\"", label, target.display())),
+                    Err(e) => ctx.log(Level::Error, format!("{}: Unable to create \"{}\" ({})", label, target.display(), e)),
                 }
             }
-            Err(e) => ctx.log(Level::Error, format!("{} : Failed! {}", label, e)),
+            Err(e) => ctx.log(Level::Error, format!("{}: Failed! {}", label, e)),
         }
     }
 
@@ -589,7 +594,20 @@ fn run(spec: JobSpec, ctx: &mut Ctx) {
         }
     }
 
-    // 8. Index and log.
+    // 8. Put back restored Wi-Fi networks and desktop icon layout.
+    if !ctx.cancelled() {
+        for (g, dir) in &spec.apply_after {
+            if !dir.is_dir() {
+                continue;
+            }
+            match system::apply_restored(*g, dir) {
+                Ok(msg) => ctx.log(Level::Ok, msg),
+                Err(e) => ctx.log(Level::Warning, e),
+            }
+        }
+    }
+
+    // 9. Index and log.
     let cancelled = ctx.cancelled();
     {
         ctx.p.lock().unwrap().phase = Phase::Finishing;
@@ -615,6 +633,15 @@ fn run(spec: JobSpec, ctx: &mut Ctx) {
             Mode::Transfer => "Transfer job is finished!",
         };
         ctx.log(Level::Title, finished);
+        let (copied, failed) = {
+            let p = ctx.p.lock().unwrap();
+            (p.copied_files, p.failed_files)
+        };
+        if failed == 0 && copied > 0 {
+            ctx.log(Level::Ok, format!("All {} copied files were checked and match the originals", copied));
+        } else if failed > 0 {
+            ctx.log(Level::Error, format!("{} file(s) could not be copied. Use \"Retry failed files\" to try them again.", failed));
+        }
         if errors > 0 {
             ctx.log(Level::Error, format!("There are errors ({})", errors));
         } else if warnings > 0 {
@@ -699,19 +726,19 @@ fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists)
                     skip(ctx, job, &label);
                     return;
                 }
-                ctx.log(Level::Info, format!("{} : Overwriting file \"{}\"", label, job.dst.display()));
+                ctx.log(Level::Info, format!("{}: Overwriting file \"{}\"", label, job.dst.display()));
             }
             OnExists::KeepBoth => {
                 let renamed = free_name(&job.dst);
                 match fs::rename(&job.dst, &renamed) {
-                    Ok(_) => ctx.log(Level::Info, format!("{} : \"{}\" Renamed as \"{}\"", label, job.dst.display(), renamed.display())),
+                    Ok(_) => ctx.log(Level::Info, format!("{}: \"{}\" Renamed as \"{}\"", label, job.dst.display(), renamed.display())),
                     Err(e) => {
                         ctx.log(Level::Warning, format!("Could not remove existing file \"{}\" ({})", job.dst.display(), e));
                     }
                 }
             }
             OnExists::Overwrite | OnExists::Ask => {
-                ctx.log(Level::Info, format!("{} : Overwriting file \"{}\"", label, job.dst.display()));
+                ctx.log(Level::Info, format!("{}: Overwriting file \"{}\"", label, job.dst.display()));
             }
         }
         // Read-only targets can't be overwritten: clear the flag first.
@@ -726,7 +753,7 @@ fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists)
     }
     if let Some(parent) = job.dst.parent() {
         if let Err(e) = fs::create_dir_all(parent) {
-            ctx.log(Level::Error, format!("{} : Unable to create \"{}\" ({})", label, parent.display(), e));
+            ctx.log(Level::Error, format!("{}: Unable to create \"{}\" ({})", label, parent.display(), e));
         }
     }
 
@@ -754,12 +781,15 @@ fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists)
         let _ = fs::remove_file(&job.dst);
         return;
     }
-    if ok {
-        let src_len = fs::metadata(&job.src).map(|m| m.len()).unwrap_or(job.size);
-        let dst_len = fs::metadata(&job.dst).map(|m| m.len()).unwrap_or(0);
-        if src_len != dst_len {
-            ctx.log(Level::Warning, format!("Copied file's size does not match with original file \"{}\"", job.dst.display()));
+    // Verify: the copy must be the same size as the original, or it gets one more try.
+    if ok && !sizes_match(&job.src, &job.dst, job.size) {
+        ctx.log(Level::Warning, format!("The copy of \"{}\" doesn't match the original. Copying it again ...", job.src.display()));
+        ok = try_copy(ctx, &job.src, &job.dst, job.size) && sizes_match(&job.src, &job.dst, job.size);
+        if !ok {
+            ctx.log(Level::Error, format!("The copy of \"{}\" still doesn't match the original", job.src.display()));
         }
+    }
+    if ok {
         done(ctx, job.size);
         if moving {
             if fs::remove_file(&job.src).is_ok() {
@@ -781,6 +811,7 @@ fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists)
         p.failed_files += 1;
         p.failed_bytes += job.size;
         p.done_bytes += job.size;
+        p.failed.push((label.clone(), job.src.clone(), job.dst.clone()));
     }
     // Is the target still there?
     if let Some(root) = drive_root(&job.dst) {
@@ -799,10 +830,34 @@ fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists)
 }
 
 fn skip(ctx: &mut Ctx, job: &FileJob, label: &str) {
-    ctx.log(Level::Info, format!("{} : Skipping file \"{}\"", label, job.dst.display()));
+    ctx.log(Level::Info, format!("{}: Skipping file \"{}\"", label, job.dst.display()));
     let mut p = ctx.p.lock().unwrap();
     p.copied_files += 1;
     p.done_bytes += job.size;
+}
+
+/// A job that copies only the files that failed last time (overwriting any partial copies).
+pub fn retry_spec(previous: &JobSpec, failed: &[(String, PathBuf, PathBuf)]) -> JobSpec {
+    JobSpec {
+        tasks: failed.iter().map(|(label, src, dst)| Task { label: label.clone(), source: Source::File(src.clone()), target: dst.clone() }).collect(),
+        exclude_files: vec![],
+        exclude_dirs: vec![],
+        on_exists: OnExists::Overwrite,
+        purge: false,
+        check_size: false,
+        after: AfterJob::Nothing,
+        backup_root: None,
+        index: None,
+        set_wallpaper: None,
+        apply_after: vec![],
+        ..previous.clone()
+    }
+}
+
+/// The copy is the same size as the original (the original's size when it was listed, if it's gone).
+fn sizes_match(src: &Path, dst: &Path, listed: u64) -> bool {
+    let src_len = fs::metadata(src).map(|m| m.len()).unwrap_or(listed);
+    fs::metadata(dst).map(|m| m.len() == src_len).unwrap_or(false)
 }
 
 fn done(ctx: &mut Ctx, size: u64) {
@@ -965,6 +1020,7 @@ mod tests {
             backup_root: None,
             index: None,
             set_wallpaper: None,
+            apply_after: vec![],
         };
         for _ in 0..2 {
             let h = start(spec.clone(), || {});

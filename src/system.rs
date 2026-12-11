@@ -220,6 +220,56 @@ fn expand_env(raw: &str, profile: &str) -> String {
     out
 }
 
+/// Put restored settings back for the signed-in user: Wi-Fi networks (`netsh wlan add profile`)
+/// and the desktop icon layout (`reg import`, with Explorer restarted so it reads the layout).
+pub fn apply_restored(g: crate::items::Gen, dir: &Path) -> Result<String, String> {
+    use crate::items::Gen;
+    match g {
+        Gen::WifiKeys => {
+            let files: Vec<PathBuf> = std::fs::read_dir(dir)
+                .map_err(|e| format!("Wi-Fi networks: {e}"))?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().map(|x| x.eq_ignore_ascii_case("xml")).unwrap_or(false))
+                .collect();
+            if files.is_empty() {
+                return Ok("Wi-Fi networks: none in the backup".into());
+            }
+            let mut added = 0;
+            for f in &files {
+                let ok = hidden(Command::new("netsh").args(["wlan", "add", "profile"]).arg(format!("filename={}", f.display())).arg("user=all"))
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                if ok {
+                    added += 1;
+                }
+            }
+            if added == files.len() {
+                Ok(format!("Wi-Fi networks: added {added} saved network(s)"))
+            } else {
+                Err(format!("Wi-Fi networks: added {added} of {} (this PC may have no Wi-Fi adapter)", files.len()))
+            }
+        }
+        Gen::DesktopLayout => {
+            let reg = dir.join("desktop_icon_layout.reg");
+            if !reg.is_file() {
+                return Ok("Desktop icon positions: none in the backup".into());
+            }
+            // Explorer writes its own layout when it closes, so stop it first, import, then start it.
+            let _ = hidden(Command::new("taskkill").args(["/f", "/im", "explorer.exe"])).output();
+            let ok = hidden(Command::new("reg").args(["import"]).arg(&reg)).output().map(|o| o.status.success()).unwrap_or(false);
+            let _ = Command::new("explorer.exe").spawn();
+            if ok {
+                Ok("Desktop icon positions put back (best with the same screen resolution as the old PC)".into())
+            } else {
+                Err("Desktop icon positions: Windows didn't accept the saved layout".into())
+            }
+        }
+        _ => Ok(String::new()),
+    }
+}
+
 /// Make a picture the signed-in user's desktop background.
 pub fn set_wallpaper(path: &Path) -> Result<(), String> {
     // Windows' own cached copy ("TranscodedWallpaper") has no extension; give it one so it loads.

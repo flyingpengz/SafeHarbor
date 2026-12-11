@@ -26,14 +26,14 @@ pub enum Category {
 impl Category {
     pub fn title(self) -> &'static str {
         match self {
-            Category::PersonalFolders => "Personal folders :",
-            Category::WebBrowsers => "Web browsers :",
-            Category::Email => "Email :",
-            Category::Office => "Office :",
-            Category::Misc => "Misc :",
-            Category::Cloud => "Cloud files (local copies) :",
-            Category::Security => "Passwords & keys (your own data, for migration) :",
-            Category::Public => "Public data :",
+            Category::PersonalFolders => "Personal folders:",
+            Category::WebBrowsers => "Web browsers:",
+            Category::Email => "Email:",
+            Category::Office => "Office:",
+            Category::Misc => "Misc:",
+            Category::Cloud => "Cloud files (local copies):",
+            Category::Security => "Passwords & keys (your own data, for migration):",
+            Category::Public => "Public data:",
         }
     }
     /// Order of the sections on the "User's data" page (top to bottom).
@@ -178,7 +178,7 @@ pub static CATALOG: &[ItemDef] = &[
     user("Videos", "My Videos", PersonalFolders, &["{P}Videos"], true, ("V", PUR)),
     ItemDef {
         id: "Wallpaper",
-        label: "Desktop WallPaper",
+        label: "Desktop wallpaper",
         category: PersonalFolders,
         scope: Scope::User,
         kind: Kind::Wallpaper,
@@ -216,7 +216,7 @@ pub static CATALOG: &[ItemDef] = &[
     user("Favorites", "Favorites folder", PersonalFolders, &["{P}Favorites"], true, ("★", YEL)),
     user("Contacts", "Contacts", PersonalFolders, &["{P}Contacts"], false, ("C", BLUE)),
     user("SavedGames", "Saved Games", PersonalFolders, &["{P}Saved Games"], false, ("G", GRN)),
-    user("Links", "Links (Explorer favourites bar)", PersonalFolders, &["{P}Links"], false, ("Ln", BLUE)),
+    user("Links", "Links (Explorer favorites bar)", PersonalFolders, &["{P}Links"], false, ("Ln", BLUE)),
     user("Searches", "Saved searches", PersonalFolders, &["{P}Searches"], false, ("Se", GRY)),
     user("Screenshots", "Screenshots", PersonalFolders, &["{P}Pictures\\Screenshots"], false, ("Sc", GRN)),
     user("CameraRoll", "Camera Roll", PersonalFolders, &["{P}Pictures\\Camera Roll"], false, ("Cr", PUR)),
