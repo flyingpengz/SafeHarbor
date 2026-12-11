@@ -99,7 +99,9 @@ pub struct ItemDef {
     pub scope: Scope,
     pub kind: Kind,
     pub paths: &'static [&'static str],
-    /// Checked automatically when it is found.
+    /// The original "ticked by default" flag. SafeHarbor now ticks everything it finds except
+    /// the opt-in items (app::is_opt_in), so this is kept for reference only.
+    #[allow(dead_code)]
     pub default_on: bool,
     /// Browser profile: cache folders can be skipped.
     pub browser: bool,

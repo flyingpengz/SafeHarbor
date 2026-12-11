@@ -462,6 +462,18 @@ impl App {
         painter.text(p.min + vec2(36.0, 18.0), Align2::LEFT_CENTER, src_title, font(17.0), INK);
         letter(p.min + vec2(half + 14.0, 18.0), "B");
         painter.text(p.min + vec2(half + 32.0, 18.0), Align2::LEFT_CENTER, "To user on this PC:", font(17.0), INK);
+        // Make a new account to restore / transfer into (needs administrator).
+        let nu = Rect::from_min_size(pos2(p.right() - 126.0, p.top() + 4.0), vec2(114.0, 26.0));
+        let resp = theme::button(ui, nu, "+ New user", 15.0, self.is_admin);
+        let resp = if self.is_admin {
+            resp.on_hover_text("Create a new account on this PC")
+        } else {
+            resp.on_hover_text("Restart SafeHarbor as administrator to add accounts")
+        };
+        if resp.clicked() {
+            self.new_user = crate::app::NewUserForm::default();
+            self.modal = Some(Modal::NewUser);
+        }
         let sources = self.link_sources();
         let targets = self.local_profiles.clone();
         if self.link_src >= sources.len() {
@@ -480,14 +492,26 @@ impl App {
                 }
             });
         });
+        let mut add_account = false;
+        let can_add = self.is_admin;
         ui.scope_builder(UiBuilder::new().max_rect(Rect::from_min_size(p.min + vec2(half + 4.0, 34.0), vec2(half - 56.0, 29.0))), |ui| {
             let shown = targets.get(link_dst).cloned().unwrap_or_default();
             ComboBox::from_id_salt("link_dst").width(half - 64.0).selected_text(egui::RichText::new(shown).font(font(16.0))).show_ui(ui, |ui| {
                 for (i, s) in targets.iter().enumerate() {
                     ui.selectable_value(&mut link_dst, i, s);
                 }
+                ui.separator();
+                let item = ui.add_enabled(can_add, egui::Button::selectable(false, "Add a local user account..."));
+                let item = if can_add { item } else { item.on_disabled_hover_text("Restart SafeHarbor as administrator to add accounts") };
+                if item.clicked() {
+                    add_account = true;
+                }
             });
         });
+        if add_account {
+            self.new_user = crate::app::NewUserForm::default();
+            self.modal = Some(Modal::NewUser);
+        }
         // Choosing a target user, or clicking "+", links the two accounts.
         let target_changed = link_dst != self.link_dst;
         self.link_src = link_src;
@@ -521,7 +545,8 @@ impl App {
         let mut sel = self.selected_link;
         draw_string_list(ui, list, &rows, &mut sel, "links");
         self.selected_link = sel;
-        let del_key = ui.input(|i| i.key_pressed(egui::Key::Delete));
+        // Delete removes the selected line, unless the key is meant for a text box or an open box.
+        let del_key = self.modal.is_none() && !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Delete));
         let rm = Rect::from_min_size(pos2(list.right() + 9.0, list.top() + 2.0), vec2(30.0, 30.0));
         let rm_clicked = theme::plus_minus(ui, rm, false, self.selected_link.is_some()).on_hover_text("Remove the selected line").clicked();
         if (rm_clicked || del_key) && self.selected_link.is_some() {
@@ -548,13 +573,47 @@ impl App {
         let mut open_folder: Option<PathBuf> = None;
         let mut open_page: Option<(&str, &str)> = None;
         let mut delete_dir: Option<PathBuf> = None;
-        let own_buttons = matches!(modal, Modal::AdminPrompt | Modal::Passwords(_));
+        let mut form = self.new_user.clone();
+        let mut create_user = false;
+        let own_buttons = matches!(modal, Modal::AdminPrompt | Modal::Passwords(_) | Modal::NewUser);
         let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(18)).corner_radius(CornerRadius::same(10));
         egui::Modal::new(egui::Id::unique("message")).frame(frame).show(ctx, |ui| {
             ui.set_width(if own_buttons { 520.0 } else { 460.0 });
             match modal {
                 Modal::Message(m) => {
                     ui.label(egui::RichText::new(m).font(font(17.0)));
+                }
+                Modal::NewUser => {
+                    ui.label(egui::RichText::new("Add a user account to this PC").font(theme::bold(19.0)));
+                    ui.add_space(8.0);
+                    let field = |ui: &mut Ui, label: &str, value: &mut String, password: bool| {
+                        ui.label(egui::RichText::new(label).font(font(15.0)));
+                        ui.add(TextEdit::singleline(value).font(font(16.0)).password(password).desired_width(f32::INFINITY));
+                        ui.add_space(4.0);
+                    };
+                    field(ui, "User name", &mut form.name, false);
+                    field(ui, "Password (optional)", &mut form.password, true);
+                    if !form.password.is_empty() {
+                        field(ui, "Type the password again", &mut form.password2, true);
+                    }
+                    ui.checkbox(&mut form.admin, egui::RichText::new("Administrator (can install programs and change settings)").font(font(15.0)));
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("This makes a local account. The customer can link it to a Microsoft account later in Settings.").font(font(13.5)).color(INK_MUTED));
+                    if !form.error.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(&form.error).font(font(14.5)).color(ERR));
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(egui::RichText::new("  Cancel  ").font(font(16.0)))).clicked() {
+                            close = true;
+                        }
+                        ui.add_space(6.0);
+                        let go = egui::Button::new(egui::RichText::new("  Create account  ").font(theme::bold(16.0)).color(Color32::WHITE)).fill(ACCENT);
+                        if ui.add(go).clicked() {
+                            create_user = true;
+                        }
+                    });
                 }
                 Modal::AdminPrompt => {
                     ui.label(egui::RichText::new("SafeHarbor isn't running as administrator").font(theme::bold(19.0)));
@@ -660,6 +719,20 @@ impl App {
                 }
             }
         });
+        if form.password.is_empty() {
+            form.password2.clear();
+        }
+        self.new_user = form;
+        // Enter in the new-account box creates it (instead of closing the box).
+        let is_new_user = matches!(self.modal, Some(Modal::NewUser));
+        if is_new_user && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+            create_user = true;
+        }
+        if create_user {
+            ctx.set_cursor_icon(egui::CursorIcon::Wait);
+            self.create_new_user();
+            return;
+        }
         if admin_yes {
             if system::relaunch_as_admin() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -697,7 +770,7 @@ impl App {
             self.update_dismissed = true;
             close = true;
         }
-        if !busy && (close || ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter))) {
+        if !busy && (close || ctx.input(|i| i.key_pressed(egui::Key::Escape) || (!is_new_user && i.key_pressed(egui::Key::Enter)))) {
             self.modal = None;
         }
     }

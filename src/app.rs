@@ -47,6 +47,8 @@ pub enum Modal {
     AdminPrompt,
     /// After a restore: import the saved browser passwords, then delete the files.
     Passwords(PathBuf),
+    /// Restore / transfer: make a new local account on this PC to copy into.
+    NewUser,
     /// New release found on GitHub: install it or not.
     Update,
 }
@@ -116,6 +118,17 @@ pub struct App {
     pub last_spec: Option<JobSpec>,
     /// The "import your browser passwords" box was already shown for the current job.
     pub passwords_prompted: bool,
+    /// The "new user account" box: what's typed in it.
+    pub new_user: NewUserForm,
+}
+
+#[derive(Default, Clone)]
+pub struct NewUserForm {
+    pub name: String,
+    pub password: String,
+    pub password2: String,
+    pub admin: bool,
+    pub error: String,
 }
 
 impl App {
@@ -144,6 +157,7 @@ impl App {
             editing_path: None,
             last_spec: None,
             passwords_prompted: false,
+            new_user: NewUserForm::default(),
             screen: Screen::Welcome,
             mode: Mode::Backup,
             is_admin,
@@ -380,6 +394,11 @@ impl App {
         }
         if page == "admin" {
             self.modal = Some(Modal::AdminPrompt);
+            return;
+        }
+        if page == "newuser" {
+            self.set_mode(Mode::Transfer);
+            self.modal = Some(Modal::NewUser);
             return;
         }
         if page == "passwords" {
@@ -856,6 +875,46 @@ impl App {
         self.job = Some(engine::start(spec, move || c.request_repaint()));
         self.apply_to_all = false;
         self.screen = Screen::Job;
+    }
+
+    /// Create the account typed in the "new user" box, then link the chosen source user to it.
+    pub fn create_new_user(&mut self) {
+        let f = self.new_user.clone();
+        if let Err(e) = system::valid_user_name(&f.name) {
+            self.new_user.error = e;
+            return;
+        }
+        if f.password != f.password2 {
+            self.new_user.error = "The two passwords don't match.".into();
+            return;
+        }
+        match system::create_local_user(&f.name, &f.password, f.admin) {
+            Ok(folder) => {
+                self.local_profiles = system::list_profiles(&self.system_drive);
+                if !self.local_profiles.iter().any(|p| p.eq_ignore_ascii_case(&folder)) {
+                    self.local_profiles.push(folder.clone());
+                }
+                if let Some(i) = self.local_profiles.iter().position(|p| p.eq_ignore_ascii_case(&folder)) {
+                    self.link_dst = i;
+                }
+                let mut text = format!("The account \"{}\" was created", f.name.trim());
+                if let Some(src) = self.link_sources().get(self.link_src).cloned() {
+                    let dst = self.local_profiles[self.link_dst].clone();
+                    if !self.links.iter().any(|(a, b)| *a == src && *b == dst) {
+                        self.links.push((src.clone(), dst.clone()));
+                        self.reset_job_state();
+                    }
+                    text.push_str(&format!(" and {} is now linked to it", src));
+                }
+                text.push('.');
+                if f.password.is_empty() {
+                    text.push_str(" It has no password yet: the customer can sign in and set one.");
+                }
+                self.new_user = NewUserForm::default();
+                self.modal = Some(Modal::Message(text));
+            }
+            Err(e) => self.new_user.error = e,
+        }
     }
 
     /// Run the last job again for just the files that failed.

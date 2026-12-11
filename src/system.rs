@@ -356,6 +356,95 @@ pub fn shutdown() {
     let _ = hidden(Command::new("shutdown").args(["/s", "/t", "60", "/c", "SafeHarbor finished. Shutting down in 60 seconds."])).spawn();
 }
 
+/// A user name Windows accepts for a local account.
+pub fn valid_user_name(name: &str) -> Result<(), String> {
+    let n = name.trim();
+    if n.is_empty() {
+        return Err("Type a user name.".into());
+    }
+    if n.chars().count() > 20 {
+        return Err("User names can be at most 20 characters.".into());
+    }
+    if n.chars().any(|c| "\"/\\[]:;|=,+*?<>@".contains(c) || c.is_control()) {
+        return Err("User names can't contain \" / \\ [ ] : ; | = , + * ? < > @".into());
+    }
+    if n.chars().all(|c| c == '.' || c == ' ') {
+        return Err("That user name isn't allowed.".into());
+    }
+    Ok(())
+}
+
+/// Create a local Windows account (optionally an administrator) and its profile folder, so files
+/// can be restored into it before anyone signs in. Returns the profile folder's name.
+/// Needs administrator rights.
+pub fn create_local_user(name: &str, password: &str, admin: bool) -> Result<String, String> {
+    let name = name.trim();
+    valid_user_name(name)?;
+    // The name and password go through environment variables, not the command line.
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+try {
+    $n = $env:SH_NEW_USER
+    if (Get-LocalUser -Name $n -ErrorAction SilentlyContinue) { throw "An account named '$n' already exists on this PC." }
+    if ($env:SH_NEW_PW) {
+        $p = ConvertTo-SecureString $env:SH_NEW_PW -AsPlainText -Force
+        $u = New-LocalUser -Name $n -Password $p -PasswordNeverExpires
+    } else {
+        $u = New-LocalUser -Name $n -NoPassword
+    }
+    # Users and Administrators by their fixed IDs, so this works in any Windows language
+    Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $u -ErrorAction SilentlyContinue
+    if ($env:SH_NEW_ADMIN -eq '1') { Add-LocalGroupMember -SID 'S-1-5-32-544' -Member $u }
+    'SID:' + $u.SID.Value
+} catch {
+    'ERROR:' + $_.Exception.Message
+    exit 1
+}
+"#;
+    let out = hidden(
+        Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+            .env("SH_NEW_USER", name)
+            .env("SH_NEW_PW", password)
+            .env("SH_NEW_ADMIN", if admin { "1" } else { "0" }),
+    )
+    .output()
+    .map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    if let Some(err) = text.lines().find_map(|l| l.trim().strip_prefix("ERROR:")) {
+        return Err(err.trim().to_string());
+    }
+    let Some(sid) = text.lines().find_map(|l| l.trim().strip_prefix("SID:")).map(|s| s.trim().to_string()) else {
+        return Err(format!("Windows didn't create the account ({})", output_tail(&out)));
+    };
+    create_profile(&sid, name)
+}
+
+/// Make Windows create the account's profile folder now (as it would at the first sign-in).
+#[cfg(windows)]
+fn create_profile(sid: &str, name: &str) -> Result<String, String> {
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (w_sid, w_name) = (wide(sid), wide(name));
+    let mut buf = vec![0u16; 520];
+    let hr = unsafe { windows_sys::Win32::UI::Shell::CreateProfile(w_sid.as_ptr(), w_name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    // 0x800700B7: the profile already exists.
+    if hr != 0 && hr as u32 != 0x8007_00B7 {
+        return Err(format!(
+            "The account \"{name}\" was created, but Windows couldn't prepare its user folder (error 0x{:08X}). Sign in to it once, then restore again.",
+            hr as u32
+        ));
+    }
+    let len = buf.iter().position(|c| *c == 0).unwrap_or(0);
+    let path = String::from_utf16_lossy(&buf[..len]);
+    let folder = Path::new(&path).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| name.to_string());
+    Ok(folder)
+}
+
+#[cfg(not(windows))]
+fn create_profile(_sid: &str, _name: &str) -> Result<String, String> {
+    Err("only available on Windows".into())
+}
+
 /// Opens a page in a given browser (`chrome`, `msedge`...), for its own settings pages.
 pub fn open_in_browser(browser: &str, url: &str) {
     #[cfg(windows)]
@@ -535,4 +624,18 @@ pub fn human_size(bytes: u64) -> String {
         i += 1;
     }
     format!("{:.2} {}", v, U[i])
+}
+
+#[cfg(test)]
+mod user_name_tests {
+    use super::valid_user_name;
+    #[test]
+    fn user_names() {
+        assert!(valid_user_name("Sam").is_ok());
+        assert!(valid_user_name("Mary Jo").is_ok());
+        assert!(valid_user_name("").is_err());
+        assert!(valid_user_name("a/b").is_err());
+        assert!(valid_user_name("...").is_err());
+        assert!(valid_user_name("abcdefghijklmnopqrstu").is_err());
+    }
 }
