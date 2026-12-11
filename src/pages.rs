@@ -33,7 +33,8 @@ impl App {
             .iter()
             .filter(|i| i.scope == scope)
             .filter(|i| match i.kind {
-                Kind::Report(_) => self.mode == Mode::Backup,
+                // Restore: the backup's lists. Transfer: the old drive's program list only.
+                Kind::Report(r) => self.mode != Mode::Transfer || r == crate::items::Report::InstalledSoftware,
                 Kind::Generated(_) => self.mode != Mode::Transfer,
                 _ => true,
             })
@@ -196,15 +197,26 @@ impl App {
         }
         let path_rect = Rect::from_min_max(pos2(r.left() + 6.0, r.top() + 39.0), pos2(r.right() - 6.0, r.bottom() - 6.0));
         if let Kind::Report(_) = item.kind {
-            painter.text(path_rect.min + vec2(4.0, path_rect.height() / 2.0), Align2::LEFT_CENTER, "Saved as a list in the backup, so you know what to reinstall", font(14.5), INK_MUTED);
+            let note = match (self.mode, found) {
+                (Mode::Backup, _) => "Saved as a list in the backup, so you know what to reinstall",
+                (Mode::Restore, true) => "Copied to the Public Desktop (every user sees it)",
+                (Mode::Restore, false) => "Not in this backup",
+                (Mode::Transfer, true) => "The old PC's programs, saved to the Public Desktop",
+                (Mode::Transfer, false) if !self.is_admin => "Needs SafeHarbor running as administrator",
+                (Mode::Transfer, false) => "Only when copying from another drive",
+            };
+            painter.text(path_rect.min + vec2(4.0, path_rect.height() / 2.0), Align2::LEFT_CENTER, note, font(14.5), if found { INK_MUTED } else { GHOST_TEXT });
             return;
         }
         if let Kind::Generated(g) = item.kind {
             use crate::items::Gen;
             let note = match (self.mode, found, g) {
                 (Mode::Restore, true, Gen::Printers) => "Put back automatically (needs administrator)",
-                (Mode::Restore, true, Gen::WifiKeys | Gen::DesktopLayout) => "Put back automatically for the signed-in user",
+                (Mode::Restore, true, Gen::WifiKeys | Gen::DesktopLayout | Gen::WindowsCredentials | Gen::MappedDrives | Gen::Accessibility | Gen::RdpHistory | Gen::Putty) => {
+                    "Put back automatically for the signed-in user"
+                }
                 (Mode::Restore, true, Gen::BrowserPasswords) => "Ready to import into the browsers after the restore",
+                (Mode::Restore, true, Gen::MailPasswords) => "Restored to Documents\\SafeHarbor (delete them once used)",
                 (Mode::Restore, true, _) => "Restored to Documents\\SafeHarbor",
                 (Mode::Restore, false, _) => "Not in this backup",
                 (_, true, _) => "Saved from this PC when the backup runs",
@@ -282,8 +294,23 @@ impl App {
         painter.text(p.min + vec2(160.0, 20.0), Align2::LEFT_CENTER, "Add folders with +, remove the selected one with \u{2212}", font(14.0), INK_MUTED);
         let list = Rect::from_min_size(p.min + vec2(4.0, 40.0), vec2(w - 50.0, 124.0));
         let mut sel = self.selected_extra_folder;
-        draw_string_list(ui, list, &self.extra_folders, &mut sel, "extra_folders");
+        let shown: Vec<String> = self.extra_folders.iter().map(|f| if self.extra_flat.contains(f) { format!("{f}   (only the files directly in it)") } else { f.clone() }).collect();
+        draw_string_list(ui, list, &shown, &mut sel, "extra_folders");
         self.selected_extra_folder = sel;
+        // Copy the selected folder with or without its subfolders.
+        if let Some(i) = self.selected_extra_folder.filter(|i| *i < self.extra_folders.len()) {
+            let folder = self.extra_folders[i].clone();
+            let flat = self.extra_flat.contains(&folder);
+            let b = Rect::from_min_size(pos2(list.right() + 8.0, list.top() + 88.0), vec2(32.0, 32.0));
+            let tip = if flat { "Copy this folder with its subfolders" } else { "Copy only the files directly in this folder (not its subfolders)" };
+            if theme::button(ui, b, if flat { "\u{2193}" } else { "1" }, 16.0, true).on_hover_text(tip).clicked() {
+                if flat {
+                    self.extra_flat.retain(|f| f != &folder);
+                } else {
+                    self.extra_flat.push(folder);
+                }
+            }
+        }
         if theme::plus_minus(ui, Rect::from_min_size(pos2(list.right() + 8.0, list.top() + 8.0), vec2(32.0, 32.0)), true, true).on_hover_text("Add extra folder").clicked() {
             if let Some(dirs) = rfd::FileDialog::new().set_title("Select extra folders to copy").pick_folders() {
                 for d in dirs {
@@ -298,7 +325,8 @@ impl App {
         if theme::plus_minus(ui, Rect::from_min_size(pos2(list.right() + 8.0, list.top() + 48.0), vec2(32.0, 32.0)), false, can_remove).on_hover_text("Remove selected extra folder").clicked() {
             if let Some(i) = self.selected_extra_folder.take() {
                 if i < self.extra_folders.len() {
-                    self.extra_folders.remove(i);
+                    let removed = self.extra_folders.remove(i);
+                    self.extra_flat.retain(|f| f != &removed);
                 }
             }
         }
@@ -360,7 +388,7 @@ impl App {
         ui.put(Rect::from_min_size(p.min + vec2(5.0, 68.0), vec2(w - 12.0, 31.0)), TextEdit::singleline(&mut self.exclude_files).font(font(16.0)));
 
         // Exclude folders (ExcludeFoldersPanel).
-        let p2 = Rect::from_min_size(area.min + vec2(4.0, 113.0), vec2(w, area.height() - 161.0));
+        let p2 = Rect::from_min_size(area.min + vec2(4.0, 113.0), vec2(w, area.height() - 161.0 - 106.0));
         theme::panel(&painter, p2);
         let resp = ui.allocate_rect(Rect::from_min_size(p2.min, vec2(400.0, 34.0)), Sense::click());
         theme::check_box(&painter, Rect::from_min_size(p2.min + vec2(5.0, 6.0), vec2(19.0, 20.0)), self.exclude_folders_on, true);
@@ -374,7 +402,7 @@ impl App {
         let mut sel = self.selected_exclude;
         draw_string_list(ui, list, &self.exclude_folders, &mut sel, "exclude_folders");
         self.selected_exclude = sel;
-        if theme::plus_minus(ui, Rect::from_min_size(pos2(list.right() + 8.0, list.top() + 4.0), vec2(32.0, 32.0)), true, true).on_hover_text("Add a folder exclusion").clicked() {
+        if theme::plus_minus(ui, Rect::from_min_size(pos2(list.right() + 10.0, list.top()), vec2(28.0, 28.0)), true, true).on_hover_text("Add a folder exclusion").clicked() {
             if let Some(dirs) = rfd::FileDialog::new().set_title("Exclude folders").pick_folders() {
                 for d in dirs {
                     let s = d.to_string_lossy().to_string();
@@ -386,13 +414,54 @@ impl App {
             }
         }
         let can_remove = self.selected_exclude.is_some();
-        if theme::plus_minus(ui, Rect::from_min_size(pos2(list.right() + 8.0, list.top() + 42.0), vec2(32.0, 32.0)), false, can_remove).on_hover_text("Remove folder exclusion").clicked() {
+        if theme::plus_minus(ui, Rect::from_min_size(pos2(list.right() + 10.0, list.top() + 32.0), vec2(28.0, 28.0)), false, can_remove).on_hover_text("Remove folder exclusion").clicked() {
             if let Some(i) = self.selected_exclude.take() {
                 if i < self.exclude_folders.len() {
                     self.exclude_folders.remove(i);
                 }
             }
         }
+
+        // Copy options (remembered for next time).
+        let p3 = Rect::from_min_size(pos2(p2.left(), p2.bottom() + 6.0), vec2(w, 100.0));
+        theme::panel(&painter, p3);
+        let col2 = p3.left() + (w / 2.0).max(380.0);
+        let check = |ui: &mut Ui, at: egui::Pos2, width: f32, value: &mut bool, text: &str, tip: &str| {
+            let r = Rect::from_min_size(at, vec2(width, 24.0));
+            let resp = ui.allocate_rect(r, Sense::click()).on_hover_text(tip);
+            theme::check_box(ui.painter(), Rect::from_min_size(r.min + vec2(0.0, 2.0), vec2(19.0, 20.0)), *value, true);
+            ui.painter().text(r.min + vec2(26.0, 12.0), Align2::LEFT_CENTER, text, font(15.5), INK);
+            if resp.clicked() {
+                *value = !*value;
+            }
+        };
+        let left_w = col2 - p3.left() - 12.0;
+        let mut st = self.settings.clone();
+        let vss_text = if self.is_admin { "Copy files in use from a snapshot (VSS)" } else { "Copy files in use from a snapshot (needs admin)" };
+        check(ui, p3.min + vec2(6.0, 6.0), left_w, &mut st.use_vss, vss_text, "Outlook data files, open databases and other files a program keeps open are copied from a Volume Shadow Copy snapshot");
+        check(ui, p3.min + vec2(6.0, 36.0), left_w, &mut st.verify_contents, "Compare each copy with the original (slower)", "Every copied file is read back and compared byte for byte, not just by size");
+        check(ui, p3.min + vec2(6.0, 66.0), left_w, &mut st.bookmarks_only, "Browsers: copy only the bookmarks", "Leaves out browsing history, cookies, extensions and saved sessions");
+        check(ui, pos2(col2, p3.top() + 6.0), 170.0, &mut st.exclude_folder_names_on, "Skip folders named", "Leave out every folder with one of these names, wherever it is (separate with \";\", wildcards allowed)");
+        ui.put(
+            Rect::from_min_size(pos2(col2 + 172.0, p3.top() + 5.0), vec2(p3.right() - col2 - 180.0, 26.0)),
+            TextEdit::singleline(&mut st.exclude_folder_names).font(font(15.0)).hint_text("node_modules;Temp"),
+        );
+        painter.text(pos2(col2, p3.top() + 48.0), Align2::LEFT_CENTER, "Give up on a stuck file after", font(15.5), INK);
+        let mut secs = st.copy_timeout_secs as u32;
+        ui.put(Rect::from_min_size(pos2(col2 + 200.0, p3.top() + 36.0), vec2(64.0, 24.0)), egui::DragValue::new(&mut secs).range(0..=3600).suffix(" s"));
+        st.copy_timeout_secs = secs as u64;
+        painter.text(pos2(col2 + 272.0, p3.top() + 48.0), Align2::LEFT_CENTER, "(0 = wait)", font(14.0), INK_MUTED);
+        if st.use_vss != self.settings.use_vss
+            || st.verify_contents != self.settings.verify_contents
+            || st.bookmarks_only != self.settings.bookmarks_only
+            || st.exclude_folder_names_on != self.settings.exclude_folder_names_on
+            || st.exclude_folder_names != self.settings.exclude_folder_names
+            || st.copy_timeout_secs != self.settings.copy_timeout_secs
+        {
+            self.settings = st;
+            self.settings.save();
+        }
+
         let prev = if self.extra_hidden() { Screen::Items(Tab::Public) } else { Screen::Items(Tab::Extra) };
         self.nav_buttons(ui, area, prev, None);
     }
@@ -463,6 +532,12 @@ impl App {
         if self.exclude_folders_on && !self.exclude_folders.is_empty() {
             rows.push((Some(("-F", [0xC0, 0x3A, 0x3A])), format!("Exclude folders: {}", self.exclude_folders.join("; ")), true));
         }
+        if self.settings.exclude_folder_names_on && !self.settings.exclude_folder_names.trim().is_empty() {
+            rows.push((Some(("-F", [0xC0, 0x3A, 0x3A])), format!("Skip folders named: {}", self.settings.exclude_folder_names.trim()), true));
+        }
+        if self.settings.bookmarks_only {
+            rows.push((Some(("★", [0xE6, 0xAA, 0x28])), "Browsers: bookmarks only".into(), true));
+        }
         rows
     }
 
@@ -527,8 +602,9 @@ impl App {
             });
         });
         self.after = after;
+        // Another location: typed beside "Restore to the original location" (third option row).
         if self.mode == Mode::Restore && !self.restore_to_original {
-            let e = Rect::from_min_size(pos2(o.x + 3.0, area.bottom() - 37.0), vec2(250.0, 27.0));
+            let e = Rect::from_min_size(pos2(o.x + 290.0, area.bottom() - 140.0 + 44.0 - 3.0), vec2(176.0, 26.0));
             ui.put(e, TextEdit::singleline(&mut self.restore_location).font(font(14.0)).hint_text("Choose another location"));
             if theme::button(ui, Rect::from_min_size(pos2(e.right() + 4.0, e.top()), vec2(30.0, 27.0)), "...", 15.0, true).clicked() {
                 if let Some(d) = rfd::FileDialog::new().set_title("Choose another location").pick_folder() {
@@ -536,7 +612,7 @@ impl App {
                 }
             }
         }
-        let gs = Rect::from_min_size(pos2(area.center().x - 120.0, area.bottom() - 33.0), vec2(240.0, 25.0));
+        let gs = Rect::from_min_size(pos2(o.x + 182.0, area.bottom() - 33.0), vec2(240.0, 25.0));
         let resp = ui.allocate_rect(gs, Sense::click());
         theme::check_box(&painter, Rect::from_min_size(gs.min + vec2(0.0, 2.0), vec2(19.0, 20.0)), self.get_size, true);
         painter.text(gs.min + vec2(27.0, 12.0), Align2::LEFT_CENTER, "Show total size before copy", font(17.0), Color32::WHITE);
@@ -563,6 +639,15 @@ impl App {
         }
         if theme::button(ui, Rect::from_min_size(pos2(o.x + 4.0, bottom), vec2(165.0, 32.0)), "Previous", 19.0, true).clicked() {
             self.screen = Screen::Items(Tab::Optional);
+        }
+        // Backups can also run later on their own (Task Scheduler) or from a script.
+        if self.mode == Mode::Backup
+            && theme::button(ui, Rect::from_min_size(pos2(area.right() - 168.0 - 150.0, bottom), vec2(142.0, 32.0)), "Schedule...", 18.0, true)
+                .on_hover_text("Run this backup later, or every day or week, with no window")
+                .clicked()
+        {
+            self.schedule.error.clear();
+            self.modal = Some(Modal::Schedule);
         }
     }
 

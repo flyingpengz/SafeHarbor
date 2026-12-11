@@ -273,6 +273,18 @@ pub fn info_glyph(p: &Painter, rect: Rect, col: Color32) {
     p.line_segment([c + vec2(0.0, -1.0), c + vec2(0.0, 5.0)], Stroke::new(2.0, col));
 }
 
+/// A cog: preferences.
+pub fn gear_glyph(p: &Painter, rect: Rect, col: Color32) {
+    let c = rect.center();
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::TAU / 8.0;
+        let d = vec2(a.cos(), a.sin());
+        p.line_segment([c + d * 6.5, c + d * 10.0], Stroke::new(3.2, col));
+    }
+    p.circle_stroke(c, 6.5, Stroke::new(2.6, col));
+    p.circle_filled(c, 2.0, col);
+}
+
 /// Square-ish icon tile for the home screen choices: a coloured tile with a white drawing.
 pub fn mode_tile(p: &Painter, rect: Rect, mode: crate::engine::Mode) {
     use crate::engine::Mode;

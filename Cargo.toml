@@ -1,7 +1,7 @@
 [package]
 name = "safeharbor"
 # 0.3.0 follows the v0.2.0 release on GitHub, so the updater never offers an older build.
-version = "0.3.7"
+version = "0.4.0"
 edition = "2021"
 description = "SafeHarbor: open-source wizard to back up, restore and transfer Windows user profiles"
 license = "MIT"
@@ -29,9 +29,16 @@ self-replace = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 aes-gcm = "0.10"
 base64 = "0.22"
+# Firefox / Thunderbird saved logins (their NSS key store).
+aes = "0.8"
+cbc = "0.1"
+des = "0.8"
+hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha1 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Diagnostics_Debug", "Win32_System_Registry", "Win32_Security_Cryptography"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Diagnostics_Debug", "Win32_System_Registry", "Win32_Security_Cryptography", "Win32_Security_Credentials"] }
 
 [profile.release]
 opt-level = 2

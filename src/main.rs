@@ -4,11 +4,17 @@
 //! `--screenshot <file.png>` opens the window without taking focus, draws about 120 frames,
 //! saves the window's picture and exits. `--page <name>` opens a given page first
 //! (welcome, settings, user, public, extra, optional, launch, transfer).
+//!
+//! `--job <file.json>` runs a saved backup job (see jobs.rs): with `--silent` there is no window
+//! (for Task Scheduler; exit code 0 done, 1 with errors, 2 not run), without it the window opens
+//! and the job starts straight away.
 
 mod app;
 mod creds;
 mod engine;
 mod items;
+mod jobs;
+mod mozilla;
 mod pages;
 mod settings;
 mod system;
@@ -97,6 +103,12 @@ fn main() -> eframe::Result {
 
     let args: Vec<String> = std::env::args().collect();
     let screenshot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1)).map(PathBuf::from);
+    let job_file = args.iter().position(|a| a.eq_ignore_ascii_case("--job")).and_then(|i| args.get(i + 1)).map(PathBuf::from);
+    if let Some(job) = &job_file {
+        if args.iter().any(|a| a.eq_ignore_ascii_case("--silent")) {
+            std::process::exit(jobs::run_silent(job));
+        }
+    }
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(app::APP_NAME)
@@ -140,6 +152,16 @@ fn main() -> eframe::Result {
             let mut app = app::App::new(cc, screenshot);
             if let Some(p) = page {
                 app.preview_page(&p);
+            }
+            // A saved job: load it and start as soon as the window is up.
+            if let Some(job) = job_file {
+                match jobs::load(&job).and_then(|j| app.apply_job(&j)) {
+                    Ok(()) => {
+                        app.autostart = true;
+                        app.modal = None;
+                    }
+                    Err(e) => app.modal = Some(app::Modal::Message(format!("The saved job couldn't be loaded: {e}"))),
+                }
             }
             Ok(Box::new(Runner(app)))
         }),

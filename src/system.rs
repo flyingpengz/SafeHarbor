@@ -30,12 +30,22 @@ pub fn current_user() -> String {
     std::env::var("USERNAME").unwrap_or_default()
 }
 
-/// Drive roots that exist (A: .. Z:).
+/// Drive roots that exist (A: .. Z:), plus any previous Windows kept in `Windows.old` after an
+/// upgrade or reset (it has its own Users and Windows folders, like a drive from another PC).
 pub fn drives() -> Vec<String> {
-    (b'A'..=b'Z')
-        .map(|c| format!("{}:\\", c as char))
-        .filter(|d| Path::new(d).exists())
-        .collect()
+    let mut out = Vec::new();
+    for c in b'A'..=b'Z' {
+        let d = format!("{}:\\", c as char);
+        if !Path::new(&d).exists() {
+            continue;
+        }
+        let old = format!("{d}Windows.old\\");
+        out.push(d);
+        if Path::new(&old).join("Users").is_dir() {
+            out.push(old);
+        }
+    }
+    out
 }
 
 /// Profile folder names in `<drive>\Users`, skipping the built-in ones.
@@ -58,6 +68,12 @@ pub fn list_profiles(drive_root: &str) -> Vec<String> {
     }
     out.sort_by_key(|a| a.to_lowercase());
     out
+}
+
+/// The signed-in user's desktop folder (wherever OneDrive or Windows has moved it).
+pub fn my_desktop() -> PathBuf {
+    let profile = std::env::var("USERPROFILE").unwrap_or_else(|_| profile_root(&system_drive(), &current_user()));
+    known_folder(&profile, "Desktop").map(PathBuf::from).unwrap_or_else(|| Path::new(&profile).join("Desktop"))
 }
 
 pub fn profile_root(drive_root: &str, user: &str) -> String {
@@ -283,7 +299,54 @@ pub fn apply_restored(g: crate::items::Gen, dir: &Path) -> Result<String, String
                 Err(format!("Printers: Windows couldn't put all of them back ({}). A driver from a different kind of PC (32-bit or ARM) has to be installed by hand", output_tail(&out)))
             }
         }
+        Gen::MappedDrives | Gen::Accessibility | Gen::RdpHistory | Gen::Putty => {
+            let name = match g {
+                Gen::MappedDrives => "Mapped network drives",
+                Gen::Accessibility => "Accessibility, mouse & pointer settings",
+                Gen::RdpHistory => "Remote Desktop connection history",
+                _ => "PuTTY saved sessions",
+            };
+            let files: Vec<PathBuf> = g.reg_keys().iter().map(|(_, f)| dir.join(f)).filter(|f| f.is_file()).collect();
+            if files.is_empty() {
+                return Ok(format!("{name}: none in the backup"));
+            }
+            let ok = files.iter().filter(|f| hidden(Command::new("reg").arg("import").arg(f)).output().map(|o| o.status.success()).unwrap_or(false)).count();
+            if g == Gen::Accessibility {
+                reload_pointers();
+            }
+            let when = match g {
+                Gen::MappedDrives => " (they reconnect at the next sign-in)",
+                Gen::Accessibility => " (some take effect after signing out and back in)",
+                _ => "",
+            };
+            if ok == files.len() {
+                Ok(format!("{name} put back{when}"))
+            } else {
+                Err(format!("{name}: Windows didn't accept {} of {} saved file(s)", files.len() - ok, files.len()))
+            }
+        }
+        Gen::WindowsCredentials => crate::creds::import_credentials(dir),
+        Gen::LocalPolicies => {
+            if !is_admin() {
+                return Err("Local group policies: copied, but SafeHarbor needs to run as administrator to apply them (or run \"gpupdate /force\" as administrator)".into());
+            }
+            let out = hidden(Command::new("gpupdate").args(["/force", "/wait:120"])).output().map_err(|e| format!("Local group policies: {e}"))?;
+            if out.status.success() {
+                Ok("Local group policies put back and applied (some need a restart)".into())
+            } else {
+                Err(format!("Local group policies: copied, but Windows reported a problem applying them ({})", output_tail(&out)))
+            }
+        }
         _ => Ok(String::new()),
+    }
+}
+
+/// Make Windows reload the mouse pointer scheme after its settings were imported.
+fn reload_pointers() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPIF_SENDWININICHANGE, SPI_SETCURSORS};
+        SystemParametersInfoW(SPI_SETCURSORS, 0, std::ptr::null_mut(), SPIF_SENDWININICHANGE);
     }
 }
 
@@ -298,6 +361,32 @@ fn output_tail(out: &std::process::Output) -> String {
     let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     let lines: Vec<&str> = text.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
     lines[lines.len().saturating_sub(3)..].join(" / ")
+}
+
+/// How the wallpaper fits the screen: (WallpaperStyle, TileWallpaper) from the signed-in user's
+/// settings, for example ("10", "0") for Fill or ("0", "1") for Tile.
+pub fn wallpaper_style() -> Option<(String, String)> {
+    let read = |name: &str| -> Option<String> {
+        let out = hidden(Command::new("reg").args(["query", r"HKCU\Control Panel\Desktop", "/v", name])).output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        text.lines().find_map(|l| l.find("REG_SZ").map(|i| l[i + 6..].trim().to_string()))
+    };
+    let style = read("WallpaperStyle")?;
+    let tile = read("TileWallpaper").unwrap_or_else(|| "0".into());
+    if style.chars().all(|c| c.is_ascii_digit()) && tile.chars().all(|c| c.is_ascii_digit()) {
+        Some((style, tile))
+    } else {
+        None
+    }
+}
+
+/// Make a picture the signed-in user's desktop background, with the old PC's fit when known.
+pub fn set_wallpaper_styled(path: &Path, style: Option<&(String, String)>) -> Result<(), String> {
+    if let Some((style, tile)) = style {
+        let _ = hidden(Command::new("reg").args(["add", r"HKCU\Control Panel\Desktop", "/v", "WallpaperStyle", "/t", "REG_SZ", "/d", style, "/f"])).output();
+        let _ = hidden(Command::new("reg").args(["add", r"HKCU\Control Panel\Desktop", "/v", "TileWallpaper", "/t", "REG_SZ", "/d", tile, "/f"])).output();
+    }
+    set_wallpaper(path)
 }
 
 /// Make a picture the signed-in user's desktop background.
@@ -567,6 +656,27 @@ pub fn gather(g: crate::items::Gen) -> Result<PathBuf, String> {
                  (run it from this folder, or give the full path to printers.printerExport)\r\n",
             );
         }
+        Gen::OfficeKeys => {
+            std::fs::write(dir.join("office-keys.txt"), crate::creds::office_key_report()).map_err(|e| e.to_string())?;
+        }
+        Gen::WindowsCredentials => crate::creds::export_credentials(&dir)?,
+        Gen::MailPasswords => crate::creds::export_mail_passwords(&dir)?,
+        Gen::MappedDrives | Gen::Accessibility | Gen::RdpHistory | Gen::Putty => {
+            let mut any = false;
+            for (key, file) in g.reg_keys() {
+                any |= reg_export(key, &dir.join(file));
+            }
+            if any {
+                let _ = std::fs::write(
+                    dir.join("HOW TO RESTORE.txt"),
+                    "SafeHarbor puts these settings back automatically when it restores this backup for the signed-in user.\r\n\r\n\
+                     To do it by hand: double-click each .reg file, click Yes, then sign out and back in.\r\n",
+                );
+            } else {
+                let _ = std::fs::write(dir.join("README.txt"), "Nothing was saved: this user has none of these settings.\r\n");
+            }
+        }
+        Gen::LocalPolicies => return Err("local group policies are copied as a folder".into()),
         Gen::DesktopLayout => {
             if reg_export(r"HKCU\Software\Microsoft\Windows\Shell\Bags\1\Desktop", &dir.join("desktop_icon_layout.reg")) {
                 let _ = std::fs::write(
@@ -590,6 +700,10 @@ pub fn gather(g: crate::items::Gen) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+pub fn run_powershell(script: &str) -> Result<String, String> {
+    powershell(script)
+}
+
 fn powershell(script: &str) -> Result<String, String> {
     // Ask for UTF-8 output so names with accents or other alphabets come through intact.
     let script = format!("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; {script}");
@@ -611,11 +725,271 @@ pub fn installed_software_csv() -> Result<String, String> {
     )
 }
 
+/// The installed programs of another Windows (a drive from the old PC), as CSV text: read from that
+/// Windows' own registry files (SOFTWARE, plus each user's NTUSER.DAT for per-user installs).
+/// The files are opened for a moment under temporary names and closed again. Needs administrator.
+pub fn installed_software_csv_offline(software_hive: &Path, user_hives: &[PathBuf]) -> Result<String, String> {
+    if !is_admin() {
+        return Err("reading the old drive's programs needs SafeHarbor to run as administrator".into());
+    }
+    if !software_hive.is_file() {
+        return Err(format!("no Windows program list at \"{}\"", software_hive.display()));
+    }
+    let script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Continue'
+$loaded = @()
+try {
+    # Left over from an earlier run that didn't finish
+    & reg.exe unload 'HKLM\SH_OLD_SW' 2>&1 | Out-Null
+    & reg.exe load 'HKLM\SH_OLD_SW' $env:SH_HIVE 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Windows couldn't open the old drive's program list" }
+    $loaded += 'HKLM\SH_OLD_SW'
+    $keys = @('Registry::HKEY_LOCAL_MACHINE\SH_OLD_SW\Microsoft\Windows\CurrentVersion\Uninstall\*',
+              'Registry::HKEY_LOCAL_MACHINE\SH_OLD_SW\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*')
+    $i = 0
+    foreach ($h in ($env:SH_USER_HIVES -split '\|' | Where-Object { $_ })) {
+        $name = "SH_OLD_U$i"
+        $i++
+        & reg.exe unload "HKU\$name" 2>&1 | Out-Null
+        & reg.exe load "HKU\$name" $h 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            $loaded += "HKU\$name"
+            $keys += "Registry::HKEY_USERS\$name\Software\Microsoft\Windows\CurrentVersion\Uninstall\*"
+        }
+    }
+    $csv = Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName } |
+        Sort-Object DisplayName -Unique | Select-Object DisplayName, DisplayVersion, Publisher, InstallDate |
+        ConvertTo-Csv -NoTypeInformation
+    $csv -join "`r`n"
+} catch {
+    'ERROR:' + $_.Exception.Message
+} finally {
+    # Let go of every handle before closing the files again
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
+    foreach ($k in $loaded) { & reg.exe unload $k 2>&1 | Out-Null }
+}
+"#;
+    let hives: Vec<String> = user_hives.iter().filter(|h| h.is_file()).map(|h| h.to_string_lossy().to_string()).collect();
+    let out = hidden(
+        Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+            .env("SH_HIVE", software_hive)
+            .env("SH_USER_HIVES", hives.join("|")),
+    )
+    .output()
+    .map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    if let Some(err) = text.lines().find_map(|l| l.trim().strip_prefix("ERROR:")) {
+        return Err(err.trim().to_string());
+    }
+    if !text.contains("DisplayName") {
+        return Err(format!("no programs found on the old drive ({})", output_tail(&out)));
+    }
+    Ok(text)
+}
+
 /// Printers as CSV text (name, driver, port).
 pub fn printers_csv() -> Result<String, String> {
     powershell(
         "Get-CimInstance Win32_Printer -ErrorAction SilentlyContinue | Select-Object Name,DriverName,PortName,Network,Shared | ConvertTo-Csv -NoTypeInformation",
     )
+}
+
+// ------------------------------------------------------------------ Snapshots (VSS) for files in use
+
+/// Take a Volume Shadow Copy snapshot of a drive (like `C:\`), so files that programs keep open
+/// can still be copied. Returns (snapshot ID, device path). Needs administrator.
+pub fn vss_create(volume: &str) -> Result<(String, String), String> {
+    if !is_admin() {
+        return Err("needs SafeHarbor running as administrator".into());
+    }
+    let script = r#"
+try {
+  $r = (Get-WmiObject -List Win32_ShadowCopy).Create($env:SH_VOLUME, 'ClientAccessible')
+  if ($r.ReturnValue -ne 0) { throw "Windows refused (code $($r.ReturnValue))" }
+  $s = Get-WmiObject Win32_ShadowCopy | Where-Object { $_.ID -eq $r.ShadowID }
+  'OK|' + $s.ID + '|' + $s.DeviceObject
+} catch { 'ERROR:' + $_.Exception.Message }
+"#;
+    let out = hidden(Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script]).env("SH_VOLUME", volume))
+        .output()
+        .map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(e) = line.strip_prefix("ERROR:") {
+            return Err(e.trim().to_string());
+        }
+        if let Some(rest) = line.strip_prefix("OK|") {
+            let mut parts = rest.splitn(2, '|');
+            let (id, device) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
+            if !id.is_empty() && !device.is_empty() {
+                return Ok((id, device));
+            }
+        }
+    }
+    Err(format!("no snapshot was made ({})", output_tail(&out)))
+}
+
+/// Remove a snapshot made by `vss_create`.
+pub fn vss_delete(id: &str) {
+    let script = "Get-WmiObject Win32_ShadowCopy | Where-Object { $_.ID -eq $env:SH_ID } | ForEach-Object { $_.Delete() }";
+    let _ = hidden(Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script]).env("SH_ID", id)).output();
+}
+
+/// Where a file is inside a snapshot: `C:\Users\Sam\x.pst` → `<device>\Users\Sam\x.pst`.
+pub fn snapshot_path(device: &str, file: &Path) -> Option<PathBuf> {
+    let s = file.to_string_lossy();
+    let rest = s.get(3..)?;
+    if s.as_bytes().get(1) != Some(&b':') || s.as_bytes().get(2) != Some(&b'\\') {
+        return None;
+    }
+    let device = device.trim_end_matches('\\');
+    // `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy3` is reached as a path once prefixed.
+    let base = if device.starts_with("\\\\?\\") { device.to_string() } else { format!("\\\\?\\GLOBALROOT{}", device.trim_start_matches("\\\\?\\GLOBALROOT")) };
+    Some(PathBuf::from(format!("{base}\\{rest}")))
+}
+
+// ------------------------------------------------------------------ Windows event log
+
+/// Write a line to the Windows Application event log (source "SafeHarbor"), so RMM tools can watch
+/// backups. `kind` is INFORMATION, WARNING or ERROR. Quietly does nothing if Windows refuses
+/// (the first event needs administrator rights to register the source).
+pub fn write_event(kind: &str, id: u32, text: &str) {
+    let text: String = text.replace('"', "'").chars().take(30000).collect();
+    let _ = hidden(Command::new("eventcreate").args(["/L", "APPLICATION", "/SO", "SafeHarbor", "/T", kind, "/ID", &id.to_string(), "/D", &text])).output();
+}
+
+// ------------------------------------------------------------------ Email
+
+/// Send an email through an SMTP server (STARTTLS when `tls`). The body is HTML.
+pub fn send_mail(mail: &crate::settings::EmailSettings, subject: &str, html_body: &str) -> Result<(), String> {
+    if mail.server.trim().is_empty() || mail.to.trim().is_empty() || mail.from.trim().is_empty() {
+        return Err("the email settings aren't complete (server, from and to are needed)".into());
+    }
+    let body_file = std::env::temp_dir().join(format!("SafeHarbor-mail-{}.htm", std::process::id()));
+    std::fs::write(&body_file, html_body).map_err(|e| e.to_string())?;
+    let script = r#"
+try {
+  $m = New-Object System.Net.Mail.MailMessage
+  $m.From = $env:SH_FROM
+  foreach ($t in ($env:SH_TO -split '[;,]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) { $m.To.Add($t) }
+  $m.Subject = $env:SH_SUBJECT
+  $m.IsBodyHtml = $true
+  $m.Body = [System.IO.File]::ReadAllText($env:SH_BODY, [System.Text.Encoding]::UTF8)
+  $c = New-Object System.Net.Mail.SmtpClient($env:SH_SERVER, [int]$env:SH_PORT)
+  $c.EnableSsl = ($env:SH_TLS -eq '1')
+  if ($env:SH_USER) { $c.Credentials = New-Object System.Net.NetworkCredential($env:SH_USER, $env:SH_PASS) }
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+  $c.Send($m)
+  'OK'
+} catch { 'ERROR:' + $_.Exception.GetBaseException().Message }
+"#;
+    let out = hidden(
+        Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+            .env("SH_FROM", mail.from.trim())
+            .env("SH_TO", mail.to.trim())
+            .env("SH_SUBJECT", subject)
+            .env("SH_BODY", &body_file)
+            .env("SH_SERVER", mail.server.trim())
+            .env("SH_PORT", mail.port.to_string())
+            .env("SH_TLS", if mail.tls { "1" } else { "0" })
+            .env("SH_USER", mail.user.trim())
+            .env("SH_PASS", crate::creds::unprotect(&mail.password)),
+    )
+    .output();
+    let _ = std::fs::remove_file(&body_file);
+    let out = out.map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    if text.lines().any(|l| l.trim() == "OK") {
+        return Ok(());
+    }
+    match text.lines().find_map(|l| l.trim().strip_prefix("ERROR:")) {
+        Some(e) => Err(e.trim().to_string()),
+        None => Err(output_tail(&out)),
+    }
+}
+
+// ------------------------------------------------------------------ Scheduled tasks
+
+/// When a scheduled backup runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum When {
+    Once,
+    Daily,
+    Weekly,
+    AtSignIn,
+}
+
+impl When {
+    pub const ALL: [When; 4] = [When::Daily, When::Weekly, When::Once, When::AtSignIn];
+    pub fn label(self) -> &'static str {
+        match self {
+            When::Once => "Once",
+            When::Daily => "Every day",
+            When::Weekly => "Every week",
+            When::AtSignIn => "When I sign in",
+        }
+    }
+}
+
+pub const WEEKDAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+
+/// Create (or replace) a task in Task Scheduler's "SafeHarbor" folder that runs `exe args`.
+/// `at` is "yyyy-mm-dd HH:MM". With a password the task runs whether the user is signed in or not.
+pub fn create_scheduled_task(name: &str, exe: &Path, args: &str, when: When, at: &str, weekday: &str, password: &str) -> Result<(), String> {
+    let script = r#"
+try {
+  $ErrorActionPreference = 'Stop'
+  $user = "$env:USERDOMAIN\$env:USERNAME"
+  $a = New-ScheduledTaskAction -Execute $env:SH_EXE -Argument $env:SH_ARGS
+  $at = [datetime]::ParseExact($env:SH_AT, 'yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)
+  switch ($env:SH_WHEN) {
+    'once'   { $t = New-ScheduledTaskTrigger -Once -At $at }
+    'daily'  { $t = New-ScheduledTaskTrigger -Daily -At $at }
+    'weekly' { $t = New-ScheduledTaskTrigger -Weekly -DaysOfWeek $env:SH_DAY -At $at }
+    'signin' { $t = New-ScheduledTaskTrigger -AtLogOn -User $user }
+  }
+  $s = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 72)
+  if ($env:SH_PW) {
+    Register-ScheduledTask -TaskName $env:SH_NAME -TaskPath '\SafeHarbor\' -Action $a -Trigger $t -Settings $s -User $user -Password $env:SH_PW -RunLevel Highest -Force | Out-Null
+  } else {
+    $p = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
+    Register-ScheduledTask -TaskName $env:SH_NAME -TaskPath '\SafeHarbor\' -Action $a -Trigger $t -Settings $s -Principal $p -Force | Out-Null
+  }
+  'OK'
+} catch { 'ERROR:' + $_.Exception.Message }
+"#;
+    let when_s = match when {
+        When::Once => "once",
+        When::Daily => "daily",
+        When::Weekly => "weekly",
+        When::AtSignIn => "signin",
+    };
+    let out = hidden(
+        Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+            .env("SH_NAME", name)
+            .env("SH_EXE", exe)
+            .env("SH_ARGS", args)
+            .env("SH_WHEN", when_s)
+            .env("SH_AT", at)
+            .env("SH_DAY", weekday)
+            .env("SH_PW", password),
+    )
+    .output()
+    .map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    if text.lines().any(|l| l.trim() == "OK") {
+        return Ok(());
+    }
+    match text.lines().find_map(|l| l.trim().strip_prefix("ERROR:")) {
+        Some(e) => Err(e.trim().to_string()),
+        None => Err(output_tail(&out)),
+    }
 }
 
 /// Format a byte count the way people read it.
@@ -644,5 +1018,20 @@ mod user_name_tests {
         assert!(valid_user_name("a/b").is_err());
         assert!(valid_user_name("...").is_err());
         assert!(valid_user_name("abcdefghijklmnopqrstu").is_err());
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::snapshot_path;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn paths_inside_a_snapshot() {
+        let dev = r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy3";
+        assert_eq!(snapshot_path(dev, Path::new(r"C:\Users\Sam\a.pst")), Some(PathBuf::from(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy3\Users\Sam\a.pst")));
+        let bare = r"\Device\HarddiskVolumeShadowCopy3";
+        assert_eq!(snapshot_path(bare, Path::new(r"D:\x.txt")), Some(PathBuf::from(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy3\x.txt")));
+        assert_eq!(snapshot_path(dev, Path::new(r"\\server\share\x")), None);
     }
 }

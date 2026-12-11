@@ -89,6 +89,41 @@ pub enum Gen {
     DesktopLayout,
     /// The PC's printers with their drivers, ports and settings (Windows' PrintBrm migration file).
     Printers,
+    /// Office (and QuickBooks) licence keys found on this PC.
+    OfficeKeys,
+    /// Saved Windows credentials (Credential Manager), put back automatically on restore.
+    WindowsCredentials,
+    /// Email account passwords (Outlook POP/IMAP accounts, Thunderbird, PostBox).
+    MailPasswords,
+    /// Mapped network drives (`.reg` export of `HKCU\Network`).
+    MappedDrives,
+    /// Accessibility, mouse and pointer settings (`.reg` exports).
+    Accessibility,
+    /// Remote Desktop connection history (`.reg` export).
+    RdpHistory,
+    /// PuTTY saved sessions and host keys (`.reg` export).
+    Putty,
+    /// Not gathered: the local group policy folder is copied like any folder, then applied with
+    /// `gpupdate` once restored.
+    LocalPolicies,
+}
+
+impl Gen {
+    /// Registry keys a gathered item saves as `.reg` files (and imports again on restore).
+    pub fn reg_keys(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Gen::MappedDrives => &[(r"HKCU\Network", "mapped_drives.reg")],
+            Gen::Accessibility => &[
+                (r"HKCU\Control Panel\Accessibility", "accessibility.reg"),
+                (r"HKCU\Software\Microsoft\Accessibility", "accessibility_more.reg"),
+                (r"HKCU\Control Panel\Cursors", "mouse_pointers.reg"),
+                (r"HKCU\Control Panel\Mouse", "mouse.reg"),
+            ],
+            Gen::RdpHistory => &[(r"HKCU\Software\Microsoft\Terminal Server Client", "remote_desktop_history.reg")],
+            Gen::Putty => &[(r"HKCU\Software\SimonTatham\PuTTY", "putty_sessions.reg")],
+            _ => &[],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -145,6 +180,11 @@ const fn browser(id: &'static str, label: &'static str, paths: &'static [&'stati
     }
 }
 
+/// A single file shared by every user (for example a program's settings file).
+const fn public_file(id: &'static str, label: &'static str, paths: &'static [&'static str], icon: (&'static str, [u8; 3])) -> ItemDef {
+    ItemDef { id, label, category: Category::Public, scope: Scope::Public, kind: Kind::File, paths, default_on: false, browser: false, icon }
+}
+
 const fn public(id: &'static str, label: &'static str, paths: &'static [&'static str], icon: (&'static str, [u8; 3])) -> ItemDef {
     ItemDef {
         id,
@@ -160,10 +200,15 @@ const fn public(id: &'static str, label: &'static str, paths: &'static [&'static
 }
 
 const fn gen_item(id: &'static str, label: &'static str, g: Gen, default_on: bool, icon: (&'static str, [u8; 3])) -> ItemDef {
+    gen_in(id, label, Category::Security, g, default_on, icon)
+}
+
+/// A gathered item shown in another section (saved settings rather than passwords).
+const fn gen_in(id: &'static str, label: &'static str, category: Category, g: Gen, default_on: bool, icon: (&'static str, [u8; 3])) -> ItemDef {
     ItemDef {
         id,
         label,
-        category: Category::Security,
+        category,
         scope: Scope::User,
         kind: Kind::Generated(g),
         paths: &[],
@@ -236,6 +281,15 @@ pub static CATALOG: &[ItemDef] = &[
     user("Screenshots", "Screenshots", PersonalFolders, &["{P}Pictures\\Screenshots"], false, ("Sc", GRN)),
     user("CameraRoll", "Camera Roll", PersonalFolders, &["{P}Pictures\\Camera Roll"], false, ("Cr", PUR)),
     user("GameCaptures", "Game captures (Videos\\Captures)", PersonalFolders, &["{P}Videos\\Captures"], false, ("Gc", PUR)),
+    user_file(
+        "QuickAccess",
+        "Quick Access pinned folders (File Explorer)",
+        PersonalFolders,
+        &["{P}AppData\\Roaming\\Microsoft\\Windows\\Recent\\AutomaticDestinations\\f01b4d95cf55d32a.automaticDestinations-ms"],
+        ("QA", YEL),
+    ),
+    gen_in("MappedDrives", "Mapped network drives", PersonalFolders, Gen::MappedDrives, true, ("Z:", TEAL)),
+    gen_in("Accessibility", "Accessibility, mouse & pointer settings", PersonalFolders, Gen::Accessibility, true, ("Ax", BLUE)),
     // ---- Web browsers ----
     browser("Firefox", "Mozilla Firefox profiles", &["{P}AppData\\Roaming\\Mozilla\\Firefox"], ("F", ORA)),
     browser("SeaMonkey", "SeaMonkey profiles", &["{P}AppData\\Roaming\\Mozilla\\SeaMonkey"], ("S", BLUE)),
@@ -247,6 +301,15 @@ pub static CATALOG: &[ItemDef] = &[
     browser("Vivaldi", "Vivaldi browser profile", &["{P}AppData\\Local\\Vivaldi\\User Data"], ("V", RED)),
     browser("Brave", "Brave browser profile", &["{P}AppData\\Local\\BraveSoftware\\Brave-Browser\\User Data"], ("B", ORA)),
     browser("OperaGX", "Opera GX browser profile", &["{P}AppData\\Roaming\\Opera Software\\Opera GX Stable"], ("GX", RED)),
+    browser("LibreWolf", "LibreWolf profiles", &["{P}AppData\\Roaming\\librewolf"], ("LW", BLUE)),
+    browser("PaleMoon", "Pale Moon profiles", &["{P}AppData\\Roaming\\Moonchild Productions\\Pale Moon"], ("PM", BLUE)),
+    browser("ComodoDragon", "Comodo Dragon profile", &["{P}AppData\\Local\\Comodo\\Dragon\\User Data"], ("CD", GRN)),
+    browser("IceDragon", "Comodo IceDragon profiles", &["{P}AppData\\Roaming\\Comodo\\IceDragon"], ("ID", TEAL)),
+    browser("Epic", "Epic Privacy Browser profile", &["{P}AppData\\Local\\Epic Privacy Browser\\User Data"], ("Ep", GRY)),
+    browser("AvastBrowser", "Avast Secure Browser profile", &["{P}AppData\\Local\\AVAST Software\\Browser\\User Data"], ("Av", ORA)),
+    browser("AVGBrowser", "AVG Secure Browser profile", &["{P}AppData\\Local\\AVG\\Browser\\User Data"], ("AV", BLUE)),
+    browser("Browser360", "360 Browser profile", &["{P}AppData\\Local\\360Chrome\\Chrome\\User Data"], ("36", GRN)),
+    browser("Maxthon", "Maxthon browser profile", &["{P}AppData\\Local\\Maxthon\\Application\\User Data", "{P}AppData\\Local\\Maxthon\\User Data"], ("Mx", BLUE)),
     // ---- Email ----
     user("Thunderbird", "Mozilla Thunderbird profiles", Email, &["{P}AppData\\Roaming\\Thunderbird"], true, ("T", BLUE)),
     ItemDef {
@@ -269,8 +332,10 @@ pub static CATALOG: &[ItemDef] = &[
     user("PostBox", "PostBox profiles", Email, &["{P}AppData\\Roaming\\Postbox"], true, ("Pb", ORA)),
     user("EMClient", "eM Client", Email, &["{P}AppData\\Roaming\\eM Client"], true, ("eM", TEAL)),
     user("OutlookRules", "Outlook rules, templates & send/receive settings", Email, &["{P}AppData\\Roaming\\Microsoft\\Outlook"], false, ("OR", BLUE)),
+    user("Mailbird", "Mailbird", Email, &["{P}AppData\\Local\\Mailbird"], true, ("Mb", BLUE)),
     // ---- Office ----
     user("WordStartup", "Microsoft Word startup folder", Office, &["{P}AppData\\Roaming\\Microsoft\\Word\\STARTUP"], false, ("W", BLUE)),
+    user("VisioShapes", "Visio custom shapes (My Shapes)", Office, &["{P}Documents\\My Shapes"], false, ("Vs", BLUE)),
     // Only the *.officeUI files: the rest of this folder is Office's own cache (gigabytes, and
     // Office rewrites it while it runs).
     ItemDef {
@@ -361,6 +426,49 @@ pub static CATALOG: &[ItemDef] = &[
     user("OBS", "OBS Studio settings", Misc, &["{P}AppData\\Roaming\\obs-studio"], false, ("OB", GRY)),
     user("Audacity", "Audacity settings", Misc, &["{P}AppData\\Roaming\\audacity"], false, ("Au", ORA)),
     user("VLC", "VLC settings", Misc, &["{P}AppData\\Roaming\\vlc"], false, ("VL", ORA)),
+    user("DaVinci", "DaVinci Resolve projects & settings", Misc, &["{P}AppData\\Roaming\\Blackmagic Design\\DaVinci Resolve"], false, ("DV", RED)),
+    user("Everything", "Everything (search) settings", Misc, &["{P}AppData\\Roaming\\Everything"], false, ("Ev", ORA)),
+    user("SyncBack", "SyncBack profiles & settings", Misc, &["{P}AppData\\Local\\2BrightSparks"], false, ("SB", ORA)),
+    // Remote access & VPN
+    // AnyDesk: only the user's own settings and address book (user.conf); the PC's AnyDesk ID is
+    // kept elsewhere, so the new PC keeps its own ID.
+    ItemDef {
+        id: "AnyDesk",
+        label: "AnyDesk settings & address book",
+        category: Misc,
+        scope: Scope::User,
+        kind: Kind::Patterns(&["user.conf"]),
+        paths: &["{P}AppData\\Roaming\\AnyDesk"],
+        default_on: false,
+        browser: false,
+        icon: ("AD", RED),
+    },
+    // RustDesk: the saved connections only (the ID and its keys stay with the old PC).
+    user("RustDesk", "RustDesk saved connections", Misc, &["{P}AppData\\Roaming\\RustDesk\\config\\peers"], false, ("RD", BLUE)),
+    gen_in("Putty", "PuTTY saved sessions & host keys", Misc, Gen::Putty, false, ("Pt", GRY)),
+    user("MRemoteNG", "mRemoteNG connections", Misc, &["{P}AppData\\Roaming\\mRemoteNG"], false, ("mR", GRN)),
+    gen_in("RdpHistory", "Remote Desktop connection history", Misc, Gen::RdpHistory, false, ("RDP", BLUE)),
+    user("OpenVPN", "OpenVPN connection profiles", Misc, &["{P}OpenVPN\\config", "{P}AppData\\Roaming\\OpenVPN Connect"], false, ("OV", ORA)),
+    // Phones & calls
+    user("MyPhoneExplorer", "MyPhoneExplorer data", Misc, &["{P}AppData\\Roaming\\MyPhoneExplorer"], false, ("MP", BLUE)),
+    user("MicroSIP", "MicroSIP settings & contacts", Misc, &["{P}AppData\\Roaming\\MicroSIP"], false, ("mS", GRN)),
+    user("Zoiper", "Zoiper 5 settings & contacts", Misc, &["{P}AppData\\Roaming\\Zoiper5"], false, ("Zp", ORA)),
+    // Password managers (their vaults are encrypted with the person's own master password)
+    user("Enpass", "Enpass vaults", Misc, &["{P}Documents\\Enpass"], false, ("En", BLUE)),
+    user(
+        "SafeInCloud",
+        "SafeInCloud database",
+        Misc,
+        &[
+            "{P}AppData\\Local\\SafeInCloud",
+            "{P}AppData\\Local\\Packages\\51041SafeInCloud.PasswordManagerSafeInCloud_wh7zearnzvtm6\\LocalCache\\Local\\SafeInCloud",
+        ],
+        false,
+        ("SC", TEAL),
+    ),
+    // Accessibility software
+    user("NVDA", "NVDA screen reader settings", Misc, &["{P}AppData\\Roaming\\nvda"], false, ("NV", PUR)),
+    user("JAWS", "JAWS screen reader settings", Misc, &["{P}AppData\\Roaming\\Freedom Scientific"], false, ("JW", PUR)),
     // ---- Cloud ----
     user("OneDrive", "Microsoft OneDrive", Cloud, &["{P}OneDrive"], false, ("☁", BLUE)),
     user("Dropbox", "Dropbox", Cloud, &["{P}Dropbox"], false, ("Db", BLUE)),
@@ -369,11 +477,14 @@ pub static CATALOG: &[ItemDef] = &[
     user("iCloud", "iCloud Drive", Cloud, &["{P}iCloudDrive"], false, ("iC", GRY)),
     user("MegaSync", "MEGAsync", Cloud, &["{P}MEGAsync"], false, ("Mg", RED)),
     // ---- Passwords & keys (this user's / machine's own data, for migration) ----
-    gen_item("BrowserPasswords", "Saved browser passwords (Chrome, Edge, Brave, ...)", Gen::BrowserPasswords, false, ("Pw", RED)),
+    gen_item("BrowserPasswords", "Saved browser passwords (Chrome, Edge, Firefox, ...)", Gen::BrowserPasswords, false, ("Pw", RED)),
     gen_item("WifiKeys", "Wi-Fi networks & keys", Gen::WifiKeys, false, ("Wi", TEAL)),
     gen_item("ProductKeys", "Windows product key & edition", Gen::ProductKeys, false, ("Ky", YEL)),
     gen_item("EnvVars", "Environment variables", Gen::EnvVars, false, ("Ev", GRY)),
     gen_item("OutlookProfiles", "Outlook accounts & profile settings", Gen::OutlookProfiles, false, ("Op", BLUE)),
+    gen_item("OfficeKeys", "Office & QuickBooks licence keys", Gen::OfficeKeys, false, ("OK", YEL)),
+    gen_item("WindowsCredentials", "Saved Windows credentials (Credential Manager)", Gen::WindowsCredentials, false, ("Cr", RED)),
+    gen_item("MailPasswords", "Email account passwords (Outlook, Thunderbird, ...)", Gen::MailPasswords, false, ("@", RED)),
     // ---- Public data ----
     public("CommonDocuments", "Common documents", &["{D}Users\\Public\\Documents"], ("Dc", YEL)),
     public("CommonDesktop", "Common desktop", &["{D}Users\\Public\\Desktop"], ("D", BLUE)),
@@ -384,6 +495,14 @@ pub static CATALOG: &[ItemDef] = &[
     public("ExpressInvoice", "NCH Express Invoice data", &["{D}ProgramData\\NCH Software\\ExpressInvoice"], ("EI", GRN)),
     public("QuickBooks", "Intuit QuickBooks data (experimental)", &["{D}Users\\Public\\Documents\\Intuit\\QuickBooks"], ("QB", GRN)),
     public("Fonts", "Fonts", &["{D}Windows\\Fonts"], ("Aa", GRY)),
+    // Put back with gpupdate after a restore (see Gen::LocalPolicies).
+    public("LocalPolicies", "Local group policies", &["{D}Windows\\System32\\GroupPolicy"], ("GP", GRY)),
+    public_file(
+        "DrayTekVPN",
+        "DrayTek Smart VPN Client profiles",
+        &["{D}Program Files\\Draytek\\Smart VPN Client\\profiles.cfg", "{D}Program Files (x86)\\Draytek\\Smart VPN Client\\profiles.cfg"],
+        ("DT", BLUE),
+    ),
     ItemDef {
         id: "RASPhone",
         label: "RASPhone.pbk (modem settings file)",

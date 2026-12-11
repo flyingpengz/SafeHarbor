@@ -18,6 +18,11 @@ impl App {
         let ctx = ui.ctx().clone();
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0.0, BG);
+        // Started with --job: start it now the window is up.
+        if self.autostart {
+            self.autostart = false;
+            self.start_job(&ctx);
+        }
         self.draw_top(ui, full);
         let below_top = Rect::from_min_max(pos2(full.left(), full.top() + TOP_H - 1.0), full.max);
         match self.screen {
@@ -41,15 +46,15 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.modal = Some(Modal::Message("A copy is still running. Click Cancel (or press Esc), wait for it to stop, then close SafeHarbor.".into()));
         }
-        // After a restore with saved browser passwords: show how to import them (once per job).
-        let passwords = self.job.as_ref().and_then(|j| {
+        // After a restore with saved browser or email passwords: show how to use them (once per job).
+        let passwords = self.job.as_ref().map(|j| {
             let p = j.progress.lock().unwrap();
-            if p.phase == Phase::Done { p.passwords_dir.clone() } else { None }
+            if p.phase == Phase::Done { p.passwords_dirs.clone() } else { Vec::new() }
         });
-        if let Some(dir) = passwords {
-            if !self.passwords_prompted && self.modal.is_none() {
+        if let Some(dirs) = passwords {
+            if !dirs.is_empty() && !self.passwords_prompted && self.modal.is_none() {
                 self.passwords_prompted = true;
-                self.modal = Some(Modal::Passwords(dir));
+                self.modal = Some(Modal::Passwords(dirs));
             }
         }
         self.draw_modals(&ctx);
@@ -80,9 +85,9 @@ impl App {
         }
         painter.text(top.min + vec2(title_x, 21.0), Align2::LEFT_CENTER, APP_NAME, font(35.0), APP_TITLE);
         let w = full.width();
-        // GitHub, logs folder and about: flat white glyph buttons.
-        for (i, which) in [0u8, 1, 2].into_iter().enumerate() {
-            let r = Rect::from_min_size(top.min + vec2(w - 108.0 + i as f32 * 34.0, 6.0), vec2(30.0, 30.0));
+        // GitHub, logs folder, preferences and about: flat white glyph buttons.
+        for (i, which) in [0u8, 1, 3, 2].into_iter().enumerate() {
+            let r = Rect::from_min_size(top.min + vec2(w - 142.0 + i as f32 * 34.0, 6.0), vec2(30.0, 30.0));
             let resp = ui.allocate_rect(r, Sense::click());
             if resp.hovered() {
                 painter.rect_filled(r, CornerRadius::same(6), Color32::from_white_alpha(40));
@@ -97,11 +102,13 @@ impl App {
                     }
                 }
                 1 => theme::folder_glyph(&painter, r, Color32::WHITE),
+                3 => theme::gear_glyph(&painter, r, Color32::WHITE),
                 _ => theme::info_glyph(&painter, r, Color32::WHITE),
             }
             let resp = resp.on_hover_text(match which {
                 0 => "SafeHarbor on GitHub",
                 1 => "Open the logs folder",
+                3 => "Logs, event log and email",
                 _ => "About and updates",
             });
             if resp.clicked() {
@@ -113,6 +120,14 @@ impl App {
                             let _ = std::fs::create_dir_all(&logs);
                             system::open_path(&logs);
                         }
+                    }
+                    3 => {
+                        self.prefs = crate::app::PrefsForm {
+                            email_password: crate::creds::unprotect(&self.settings.email.password),
+                            settings: Some(self.settings.clone()),
+                            message: String::new(),
+                        };
+                        self.modal = Some(Modal::Preferences);
                     }
                     _ => self.modal = Some(Modal::About),
                 }
@@ -317,8 +332,11 @@ impl App {
         if theme::folder_button(ui, Rect::from_min_size(pos2(edit.right() - 28.0, edit.top() + 2.0), vec2(26.0, 24.0))).clicked() {
             if let Some(dir) = rfd::FileDialog::new().set_title("Select a directory").pick_folder() {
                 let s = dir.to_string_lossy().to_string();
-                if let Some(root) = Path::new(&s).components().next() {
-                    self.source_drive = format!("{}\\", root.as_os_str().to_string_lossy());
+                // The Windows folder's parent holds Users (a drive root, or Windows.old).
+                let parent = Path::new(&s).parent().filter(|p| p.join("Users").is_dir()).map(|p| format!("{}\\", p.to_string_lossy().trim_end_matches('\\')));
+                let root = parent.or_else(|| Path::new(&s).components().next().map(|c| format!("{}\\", c.as_os_str().to_string_lossy())));
+                if let Some(root) = root {
+                    self.source_drive = root;
                     self.refresh_profiles();
                     self.windows_dir = s;
                     self.reset_job_state();
@@ -581,10 +599,17 @@ impl App {
         let mut admin_yes = false;
         let mut open_folder: Option<PathBuf> = None;
         let mut open_page: Option<(&str, &str)> = None;
-        let mut delete_dir: Option<PathBuf> = None;
+        let mut delete_dirs: Option<Vec<PathBuf>> = None;
         let mut form = self.new_user.clone();
         let mut create_user = false;
-        let own_buttons = matches!(modal, Modal::AdminPrompt | Modal::Passwords(_) | Modal::NewUser);
+        let mut sched = self.schedule.clone();
+        let mut sched_create = false;
+        let mut sched_script = false;
+        let mut prefs = self.prefs.clone();
+        let mut prefs_save = false;
+        let mut prefs_test = false;
+        let is_admin = self.is_admin;
+        let own_buttons = matches!(modal, Modal::AdminPrompt | Modal::Passwords(_) | Modal::NewUser | Modal::Schedule | Modal::Preferences);
         let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(18)).corner_radius(CornerRadius::same(10));
         egui::Modal::new(egui::Id::unique("message")).frame(frame).show(ctx, |ui| {
             ui.set_width(if own_buttons { 520.0 } else { 460.0 });
@@ -650,17 +675,17 @@ impl App {
                         }
                     });
                 }
-                Modal::Passwords(dir) => {
-                    let files: Vec<String> = std::fs::read_dir(dir)
-                        .map(|rd| {
-                            rd.flatten()
-                                .map(|e| e.file_name().to_string_lossy().to_string())
-                                .filter(|n| n.to_lowercase().ends_with(".csv"))
-                                .collect()
+                Modal::Passwords(dirs) => {
+                    let files: Vec<String> = dirs
+                        .iter()
+                        .flat_map(|dir| {
+                            std::fs::read_dir(dir)
+                                .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.to_lowercase().ends_with(".csv")).collect::<Vec<_>>())
+                                .unwrap_or_default()
                         })
-                        .unwrap_or_default();
+                        .collect();
                     let has = |prefix: &str| files.iter().any(|f| f.to_lowercase().starts_with(prefix));
-                    ui.label(egui::RichText::new("Import the saved browser passwords").font(theme::bold(19.0)));
+                    ui.label(egui::RichText::new("Import the saved passwords").font(theme::bold(19.0)));
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new("Browsers don't let other programs add passwords, so import each file in its browser:").font(font(15.0)));
                     ui.add_space(4.0);
@@ -668,13 +693,13 @@ impl App {
                         ui.label(egui::RichText::new(format!("  \u{2022}  {f}")).font(font(14.5)));
                     }
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new("Chrome: on the page that opens, click Import passwords and pick the Chrome file. Edge: on its page, open the \u{22EF} menu, choose Import passwords and pick the Edge file. Brave and Vivaldi: Settings, Passwords, Import.").font(font(14.5)));
+                    ui.label(egui::RichText::new("Chrome: on the page that opens, click Import passwords and pick the Chrome file. Edge: on its page, open the \u{22EF} menu, choose Import passwords and pick the Edge file. Firefox: Passwords, the \u{22EF} menu, Import from a File. Brave and Vivaldi: Settings, Passwords, Import. Email passwords (Outlook, Thunderbird) are for typing in when the account asks.").font(font(14.5)));
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new("The files hold passwords in plain text: delete them once you've imported them.").font(font(14.5)).color(WARN));
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
                         if ui.button(egui::RichText::new("Open the folder").font(font(15.0))).clicked() {
-                            open_folder = Some(dir.clone());
+                            open_folder = dirs.first().cloned();
                         }
                         if has("chrome") && ui.button(egui::RichText::new("Open Chrome's page").font(font(15.0))).clicked() {
                             open_page = Some(("chrome", "chrome://password-manager/settings"));
@@ -687,13 +712,137 @@ impl App {
                     ui.horizontal(|ui| {
                         let del = egui::Button::new(egui::RichText::new(" I've imported them: delete the files ").font(font(15.0)).color(Color32::WHITE)).fill(ERR);
                         if ui.add(del).clicked() {
-                            delete_dir = Some(dir.clone());
+                            delete_dirs = Some(dirs.clone());
                         }
                         ui.add_space(6.0);
                         if ui.button(egui::RichText::new("  Close  ").font(font(15.0))).clicked() {
                             close = true;
                         }
                     });
+                }
+                Modal::Schedule => {
+                    ui.label(egui::RichText::new("Schedule this backup").font(theme::bold(19.0)));
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("SafeHarbor saves these choices and Windows runs the backup on its own, with no window. New files are picked up each time.").font(font(14.5)).color(INK_MUTED));
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("Name").font(font(15.0)));
+                    ui.add(TextEdit::singleline(&mut sched.name).font(font(16.0)).desired_width(f32::INFINITY));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Run").font(font(15.0)));
+                        ComboBox::from_id_salt("sched_when").width(160.0).selected_text(egui::RichText::new(sched.when.label()).font(font(15.0))).show_ui(ui, |ui| {
+                            for w in system::When::ALL {
+                                ui.selectable_value(&mut sched.when, w, w.label());
+                            }
+                        });
+                        if sched.when == system::When::Weekly {
+                            ui.label(egui::RichText::new("on").font(font(15.0)));
+                            ComboBox::from_id_salt("sched_day").width(120.0).selected_text(egui::RichText::new(system::WEEKDAYS[sched.weekday.min(6)]).font(font(15.0))).show_ui(ui, |ui| {
+                                for (i, d) in system::WEEKDAYS.iter().enumerate() {
+                                    ui.selectable_value(&mut sched.weekday, i, *d);
+                                }
+                            });
+                        }
+                        if sched.when == system::When::Once {
+                            ui.label(egui::RichText::new("on").font(font(15.0)));
+                            ui.add(TextEdit::singleline(&mut sched.date).font(font(15.0)).desired_width(100.0).hint_text("YYYY-MM-DD"));
+                        }
+                        if sched.when != system::When::AtSignIn {
+                            ui.label(egui::RichText::new("at").font(font(15.0)));
+                            ui.add(TextEdit::singleline(&mut sched.time).font(font(15.0)).desired_width(56.0).hint_text("22:00"));
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.checkbox(&mut sched.signed_out, egui::RichText::new("Run when I'm signed out too (needs my Windows password)").font(font(15.0)));
+                    if sched.signed_out {
+                        ui.add(TextEdit::singleline(&mut sched.password).font(font(15.0)).password(true).desired_width(f32::INFINITY).hint_text("Windows password (not saved by SafeHarbor)"));
+                    }
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Email and event log reports follow the settings under the gear button. If a file already exists, it's overwritten (\"Ask\" can't be answered when nobody is there).").font(font(13.5)).color(INK_MUTED));
+                    if !is_admin {
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new("Creating the task needs SafeHarbor running as administrator. You can still save a script.").font(font(14.5)).color(WARN));
+                    }
+                    if !sched.error.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(&sched.error).font(font(14.5)).color(ERR));
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(egui::RichText::new("  Cancel  ").font(font(16.0)))).clicked() {
+                            close = true;
+                        }
+                        ui.add_space(6.0);
+                        if ui.add(egui::Button::new(egui::RichText::new("  Save as a script...  ").font(font(16.0)))).clicked() {
+                            sched_script = true;
+                        }
+                        ui.add_space(6.0);
+                        let go = egui::Button::new(egui::RichText::new("  Create scheduled task  ").font(theme::bold(16.0)).color(Color32::WHITE)).fill(ACCENT);
+                        if ui.add_enabled(is_admin, go).clicked() {
+                            sched_create = true;
+                        }
+                    });
+                }
+                Modal::Preferences => {
+                    if let Some(st) = prefs.settings.as_mut() {
+                        ui.label(egui::RichText::new("Logs and reports").font(theme::bold(19.0)));
+                        ui.add_space(6.0);
+                        ComboBox::from_id_salt("keep_logs").width(380.0).selected_text(egui::RichText::new(st.keep_logs.label()).font(font(15.0))).show_ui(ui, |ui| {
+                            for k in crate::settings::LogKeep::ALL {
+                                ui.selectable_value(&mut st.keep_logs, k, k.label());
+                            }
+                        });
+                        ui.checkbox(&mut st.desktop_logs, egui::RichText::new("Restore and transfer: also put the log on my desktop").font(font(15.0)));
+                        ui.checkbox(&mut st.event_log, egui::RichText::new("Write to the Windows event log (Application, source SafeHarbor) for RMM tools").font(font(15.0)));
+                        ui.add_space(10.0);
+                        ui.label(egui::RichText::new("Email").font(theme::bold(17.0)));
+                        ComboBox::from_id_salt("email_when").width(380.0).selected_text(egui::RichText::new(st.email.when.label()).font(font(15.0))).show_ui(ui, |ui| {
+                            for w in crate::settings::EmailWhen::ALL {
+                                ui.selectable_value(&mut st.email.when, w, w.label());
+                            }
+                        });
+                        if st.email.when != crate::settings::EmailWhen::Never {
+                            egui::Grid::new("email_grid").num_columns(2).spacing(vec2(8.0, 6.0)).show(ui, |ui| {
+                                let row = |ui: &mut Ui, label: &str, value: &mut String, hint: &str, pw: bool| {
+                                    ui.label(egui::RichText::new(label).font(font(15.0)));
+                                    ui.add(TextEdit::singleline(value).font(font(15.0)).desired_width(300.0).hint_text(hint).password(pw));
+                                    ui.end_row();
+                                };
+                                row(ui, "SMTP server", &mut st.email.server, "smtp.example.com", false);
+                                ui.label(egui::RichText::new("Port").font(font(15.0)));
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::DragValue::new(&mut st.email.port).range(1..=65535));
+                                    ui.checkbox(&mut st.email.tls, egui::RichText::new("Secure connection (STARTTLS)").font(font(15.0)));
+                                });
+                                ui.end_row();
+                                row(ui, "User name", &mut st.email.user, "often the email address", false);
+                                row(ui, "Password", &mut prefs.email_password, "saved encrypted for this Windows account", true);
+                                row(ui, "From", &mut st.email.from, "safeharbor@example.com", false);
+                                row(ui, "To", &mut st.email.to, "you@example.com (separate several with ;)", false);
+                            });
+                            ui.label(egui::RichText::new("Use port 587 (or 25) with STARTTLS; port 465 isn't supported. Gmail and Microsoft 365 need an app password.").font(font(13.5)).color(INK_MUTED));
+                        }
+                        if !prefs.message.is_empty() {
+                            ui.add_space(4.0);
+                            let color = if prefs.message.starts_with("Test email sent") { OK } else { ERR };
+                            ui.label(egui::RichText::new(&prefs.message).font(font(14.5)).color(color));
+                        }
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui.add(egui::Button::new(egui::RichText::new("  Cancel  ").font(font(16.0)))).clicked() {
+                                close = true;
+                            }
+                            ui.add_space(6.0);
+                            if st.email.when != crate::settings::EmailWhen::Never && ui.add(egui::Button::new(egui::RichText::new("  Send a test email  ").font(font(16.0)))).clicked() {
+                                prefs_test = true;
+                            }
+                            ui.add_space(6.0);
+                            let go = egui::Button::new(egui::RichText::new("  Save  ").font(theme::bold(16.0)).color(Color32::WHITE)).fill(ACCENT);
+                            if ui.add(go).clicked() {
+                                prefs_save = true;
+                            }
+                        });
+                    }
                 }
                 Modal::About => {
                     ui.horizontal(|ui| {
@@ -732,8 +881,70 @@ impl App {
             form.password2.clear();
         }
         self.new_user = form;
+        self.schedule = sched;
+        self.prefs = prefs;
+        if prefs_test || prefs_save {
+            if let Some(st) = self.prefs.settings.as_mut() {
+                st.email.password = crate::creds::protect(&self.prefs.email_password);
+            }
+        }
+        if prefs_test {
+            ctx.set_cursor_icon(egui::CursorIcon::Wait);
+            if let Some(st) = &self.prefs.settings {
+                let body = format!("<p>This is a test email from SafeHarbor on {}. Email reports are working.</p>", system::computer_name());
+                self.prefs.message = match system::send_mail(&st.email, "SafeHarbor test email", &body) {
+                    Ok(()) => format!("Test email sent to {}.", st.email.to.trim()),
+                    Err(e) => format!("The test email wasn't sent: {e}"),
+                };
+            }
+            return;
+        }
+        if prefs_save {
+            if let Some(st) = self.prefs.settings.take() {
+                self.settings.keep_logs = st.keep_logs;
+                self.settings.desktop_logs = st.desktop_logs;
+                self.settings.event_log = st.event_log;
+                self.settings.email = st.email;
+                self.settings.save();
+            }
+            self.modal = None;
+            return;
+        }
+        if sched_create {
+            ctx.set_cursor_icon(egui::CursorIcon::Wait);
+            match self.schedule_job() {
+                Ok(text) => {
+                    self.schedule.password.clear();
+                    self.schedule.error.clear();
+                    self.modal = Some(Modal::Message(text));
+                }
+                Err(e) => self.schedule.error = e,
+            }
+            return;
+        }
+        if sched_script {
+            match crate::jobs::valid_job_name(&self.schedule.name) {
+                Err(e) => self.schedule.error = e,
+                Ok(name) => {
+                    if let Some(path) = rfd::FileDialog::new().set_title("Save the backup script").set_file_name(format!("{name}.cmd")).add_filter("Batch file", &["cmd"]).save_file() {
+                        match self.save_job_script(&name, &path) {
+                            Ok(()) => {
+                                self.schedule.error.clear();
+                                self.modal = Some(Modal::Message(format!(
+                                    "Saved \"{}\". Run it as administrator to back up with these choices (no window opens).",
+                                    path.display()
+                                )));
+                            }
+                            Err(e) => self.schedule.error = e,
+                        }
+                    }
+                }
+            }
+            return;
+        }
         // Enter in the new-account box creates it (instead of closing the box).
         let is_new_user = matches!(self.modal, Some(Modal::NewUser));
+        let is_form = matches!(self.modal, Some(Modal::NewUser | Modal::Schedule | Modal::Preferences));
         if is_new_user && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
             create_user = true;
         }
@@ -754,11 +965,9 @@ impl App {
         if let Some((browser, url)) = open_page {
             system::open_in_browser(browser, url);
         }
-        if let Some(d) = delete_dir {
-            let text = match std::fs::remove_dir_all(&d) {
-                Ok(()) => "The password files were deleted.".to_string(),
-                Err(e) => format!("Couldn't delete \"{}\" ({}). Delete it by hand.", d.display(), e),
-            };
+        if let Some(dirs) = delete_dirs {
+            let problems: Vec<String> = dirs.iter().filter_map(|d| std::fs::remove_dir_all(d).err().map(|e| format!("\"{}\" ({})", d.display(), e))).collect();
+            let text = if problems.is_empty() { "The password files were deleted.".to_string() } else { format!("Couldn't delete {}. Delete it by hand.", problems.join(", ")) };
             self.modal = Some(Modal::Message(text));
             return;
         }
@@ -779,7 +988,10 @@ impl App {
             self.update_dismissed = true;
             close = true;
         }
-        if !busy && (close || ctx.input(|i| i.key_pressed(egui::Key::Escape) || (!is_new_user && i.key_pressed(egui::Key::Enter)))) {
+        if !busy && (close || ctx.input(|i| i.key_pressed(egui::Key::Escape) || (!is_form && i.key_pressed(egui::Key::Enter)))) {
+            if matches!(self.modal, Some(Modal::Schedule)) {
+                self.schedule.password.clear();
+            }
             self.modal = None;
         }
     }
@@ -866,7 +1078,11 @@ pub fn draw_string_list(ui: &mut Ui, rect: Rect, items: &[String], selected: &mu
 }
 
 fn drive_label(d: &str, _system: &str) -> String {
-    d.to_string()
+    if d.to_lowercase().ends_with("windows.old\\") {
+        format!("{}  (the previous Windows)", d)
+    } else {
+        d.to_string()
+    }
 }
 
 fn backup_label(p: &Path) -> String {

@@ -45,8 +45,12 @@ pub enum Modal {
     About,
     /// At start, when not running as administrator: what won't work, and No / Yes to restart.
     AdminPrompt,
-    /// After a restore: import the saved browser passwords, then delete the files.
-    Passwords(PathBuf),
+    /// After a restore: import the saved browser / email passwords, then delete the files.
+    Passwords(Vec<PathBuf>),
+    /// Logs, Windows event log and email settings.
+    Preferences,
+    /// Save this backup as a scheduled task (or a script).
+    Schedule,
     /// Restore / transfer: make a new local account on this PC to copy into.
     NewUser,
     /// New release found on GitHub: install it or not.
@@ -120,6 +124,51 @@ pub struct App {
     pub passwords_prompted: bool,
     /// The "new user account" box: what's typed in it.
     pub new_user: NewUserForm,
+    /// Extra folders copied without their subfolders.
+    pub extra_flat: Vec<String>,
+    /// Started with `--job`: start the job as soon as the window is up.
+    pub autostart: bool,
+    /// The "schedule this backup" box.
+    pub schedule: ScheduleForm,
+    /// The preferences box (logs, event log, email).
+    pub prefs: PrefsForm,
+}
+
+#[derive(Clone)]
+pub struct ScheduleForm {
+    pub name: String,
+    pub when: system::When,
+    pub date: String,
+    pub time: String,
+    pub weekday: usize,
+    /// Run whether the user is signed in or not (needs their Windows password).
+    pub signed_out: bool,
+    pub password: String,
+    pub error: String,
+}
+
+impl Default for ScheduleForm {
+    fn default() -> Self {
+        let tomorrow = chrono::Local::now() + chrono::Duration::days(1);
+        ScheduleForm {
+            name: "Nightly backup".into(),
+            when: system::When::Daily,
+            date: tomorrow.format("%Y-%m-%d").to_string(),
+            time: "22:00".into(),
+            weekday: 4,
+            signed_out: false,
+            password: String::new(),
+            error: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct PrefsForm {
+    pub settings: Option<Settings>,
+    /// The email password as typed (saved encrypted).
+    pub email_password: String,
+    pub message: String,
 }
 
 #[derive(Default, Clone)]
@@ -135,6 +184,17 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>) -> Self {
         crate::ui::install_fonts(&cc.egui_ctx);
         crate::ui::style(&cc.egui_ctx);
+        let app = Self::base(screenshot);
+        // Look for a newer release on GitHub at start (not when only taking a screenshot).
+        if app.screenshot.is_none() {
+            let ctx = cc.egui_ctx.clone();
+            crate::updater::check_in_background(&app.update, move || ctx.request_repaint());
+        }
+        app
+    }
+
+    /// The app's state without a window (also used to run a saved job silently).
+    pub fn base(screenshot: Option<PathBuf>) -> Self {
         let settings = Settings::load();
         let system_drive = system::system_drive();
         let drives = system::drives();
@@ -143,11 +203,6 @@ impl App {
         let user_checked = profiles.iter().map(|p| p.eq_ignore_ascii_case(&me)).collect();
         let windows_dir = format!("{}WINDOWS", system_drive);
         let update = crate::updater::new_shared();
-        // Look for a newer release on GitHub at start (not when only taking a screenshot).
-        if screenshot.is_none() {
-            let ctx = cc.egui_ctx.clone();
-            crate::updater::check_in_background(&update, move || ctx.request_repaint());
-        }
         let is_admin = system::is_admin();
         App {
             // Not an administrator: say what won't work and offer to restart as one.
@@ -158,6 +213,10 @@ impl App {
             last_spec: None,
             passwords_prompted: false,
             new_user: NewUserForm::default(),
+            extra_flat: Vec::new(),
+            autostart: false,
+            schedule: ScheduleForm::default(),
+            prefs: PrefsForm::default(),
             screen: Screen::Welcome,
             mode: Mode::Backup,
             is_admin,
@@ -288,6 +347,13 @@ impl App {
         }
     }
 
+    /// The path text an item gets when nobody has changed it.
+    pub fn default_path_text(&self, user: &str, item: &'static ItemDef) -> String {
+        let u = if item.scope == Scope::User { Some(user) } else { None };
+        let found: Vec<String> = self.default_paths(u, item).into_iter().filter(|p| Path::new(p).exists()).collect();
+        found.join("; ")
+    }
+
     /// The editable path text for a user ("" for public items) and an item.
     pub fn path_text(&mut self, user: &str, item: &'static ItemDef) -> String {
         let key = (user.to_string(), item.id);
@@ -313,8 +379,14 @@ impl App {
                 Mode::Transfer => return false,
             }
         }
-        if let Kind::Report(_) = item.kind {
-            return self.mode == Mode::Backup;
+        if let Kind::Report(r) = item.kind {
+            match self.mode {
+                Mode::Backup => return true,
+                // In a restore it's found when the backup has the list (checked below).
+                Mode::Restore => {}
+                // A transfer from another drive can read that Windows' program list (as administrator).
+                Mode::Transfer => return r == items::Report::InstalledSoftware && self.can_read_old_software(),
+            }
         }
         let text = self.path_text(user, item);
         items::split_patterns(&text).iter().any(|p| Path::new(p).exists())
@@ -322,6 +394,15 @@ impl App {
 
     /// Generated items (keys, Wi-Fi, icon layout...) read the running Windows as the signed-in
     /// person, so they only make sense for that user, backing up this same Windows install.
+    /// The old Windows' registry file with its program list, for a transfer from another drive.
+    fn old_software_hive(&self) -> PathBuf {
+        PathBuf::from(&self.windows_dir).join("System32").join("config").join("SOFTWARE")
+    }
+
+    fn can_read_old_software(&self) -> bool {
+        self.is_admin && !self.source_drive.eq_ignore_ascii_case(&self.system_drive) && self.old_software_hive().is_file()
+    }
+
     pub fn can_gather(&self, user: &str) -> bool {
         user.eq_ignore_ascii_case(&system::current_user()) && self.source_drive.eq_ignore_ascii_case(&self.system_drive)
     }
@@ -406,11 +487,26 @@ impl App {
             let _ = std::fs::create_dir_all(&dir);
             let _ = std::fs::write(dir.join("Chrome_Default.csv"), "");
             let _ = std::fs::write(dir.join("Edge_Default.csv"), "");
-            self.modal = Some(Modal::Passwords(dir));
+            self.modal = Some(Modal::Passwords(vec![dir]));
             return;
         }
         if page == "update" {
             *self.update.lock().unwrap() = crate::updater::preview_state();
+            return;
+        }
+        if page == "prefs" {
+            let mut st = self.settings.clone();
+            st.email.when = crate::settings::EmailWhen::Problems;
+            self.prefs = PrefsForm { settings: Some(st), email_password: String::new(), message: String::new() };
+            self.modal = Some(Modal::Preferences);
+            return;
+        }
+        if page == "schedule" {
+            self.set_mode(Mode::Backup);
+            self.init_checks();
+            self.screen = Screen::Launch;
+            self.schedule.when = system::When::Weekly;
+            self.modal = Some(Modal::Schedule);
             return;
         }
         self.set_mode(Mode::Backup);
@@ -472,7 +568,8 @@ impl App {
         self.reset_job_state();
         if mode == Mode::Transfer {
             // Default the source to another drive with user profiles, if there is one.
-            if let Some(d) = self.drives.iter().find(|d| !d.eq_ignore_ascii_case(&self.system_drive) && !system::list_profiles(d).is_empty()) {
+            // (Not the previous Windows kept in Windows.old: it can be picked from the list.)
+            if let Some(d) = self.drives.iter().find(|d| !d.eq_ignore_ascii_case(&self.system_drive) && !d.to_lowercase().ends_with("windows.old\\") && !system::list_profiles(d).is_empty()) {
                 self.source_drive = d.clone();
             } else {
                 self.source_drive = self.system_drive.clone();
@@ -563,6 +660,7 @@ impl App {
         let mut set_wallpaper: Option<PathBuf> = None;
         // Restored settings to apply once copied (signed-in user only).
         let mut apply_after: Vec<(items::Gen, PathBuf)> = Vec::new();
+        let mut wallpaper_style: Option<(String, String)> = None;
         let me = system::current_user();
         let mut entries = Vec::new();
         let date = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -582,7 +680,7 @@ impl App {
                             }
                             let stored = PathBuf::from(user).join(item.id);
                             tasks.push(Task { label: format!("{} - {}", user, item.label), source: Source::Generated(g), target: backup_root.join(&stored) });
-                            entries.push(IndexEntry { user: Some(user.clone()), item: item.id.to_string(), template: format!("{{P}}{}", item.id), stored: stored.to_string_lossy().to_string(), is_file: false });
+                            entries.push(IndexEntry { user: Some(user.clone()), item: item.id.to_string(), template: format!("{{P}}{}", item.id), stored: stored.to_string_lossy().to_string(), is_file: false, extra: None });
                             continue;
                         }
                         let sources = self.sources_not_covered(user, item, &user_items);
@@ -608,8 +706,10 @@ impl App {
                                     .map(|t| t.to_string())
                                     .unwrap_or_else(|| src.clone())
                             };
+                            // The wallpaper's fit (Fill, Fit, Tile...), read from the signed-in user's settings.
+                            let extra = if item.kind == Kind::Wallpaper && self.can_gather(user) { system::wallpaper_style().map(|(s, t)| format!("{s},{t}")) } else { None };
                             tasks.push(Task { label: format!("{} - {}", user, item.label), source, target: backup_root.join(&stored) });
-                            entries.push(IndexEntry { user: Some(user.clone()), item: item.id.to_string(), template, stored: stored.to_string_lossy().to_string(), is_file });
+                            entries.push(IndexEntry { user: Some(user.clone()), item: item.id.to_string(), template, stored: stored.to_string_lossy().to_string(), is_file, extra });
                         }
                     }
                 }
@@ -627,6 +727,7 @@ impl App {
                             template: format!("{{D}}Users\\Public\\Documents\\SafeHarbor\\{}", item.id),
                             stored: stored.to_string_lossy().to_string(),
                             is_file: false,
+                            extra: None,
                         });
                         continue;
                     }
@@ -637,7 +738,7 @@ impl App {
                         };
                         let stored = PathBuf::from("Public").join("Reports").join(&name);
                         tasks.push(Task { label: item.label.to_string(), source: Source::Report(r), target: backup_root.join(&stored) });
-                        entries.push(IndexEntry { user: None, item: item.id.to_string(), template: format!("{{D}}Users\\Public\\Desktop\\{}", name), stored: stored.to_string_lossy().to_string(), is_file: true });
+                        entries.push(IndexEntry { user: None, item: item.id.to_string(), template: format!("{{D}}Users\\Public\\Desktop\\{}", name), stored: stored.to_string_lossy().to_string(), is_file: true, extra: None });
                         continue;
                     }
                     let sources = self.sources_not_covered("", item, &public_items);
@@ -659,28 +760,29 @@ impl App {
                             .map(|t| t.to_string())
                             .unwrap_or_else(|| src.clone());
                         tasks.push(Task { label: item.label.to_string(), source, target: backup_root.join(&stored) });
-                        entries.push(IndexEntry { user: None, item: item.id.to_string(), template, stored: stored.to_string_lossy().to_string(), is_file });
+                        entries.push(IndexEntry { user: None, item: item.id.to_string(), template, stored: stored.to_string_lossy().to_string(), is_file, extra: None });
                     }
                 }
                 for folder in &self.extra_folders {
                     let stored = PathBuf::from("AdditionalFolders").join(drive_less(folder));
-                    tasks.push(Task { label: format!("Additional Folders - {}", folder), source: Source::Dir { path: folder.into(), patterns: None, browser: false }, target: backup_root.join(&stored) });
-                    entries.push(IndexEntry { user: None, item: "AdditionalFolders".into(), template: folder.clone(), stored: stored.to_string_lossy().to_string(), is_file: false });
+                    let flat = self.extra_flat.contains(folder);
+                    tasks.push(Task { label: format!("Additional Folders - {}", folder), source: Source::Dir { path: folder.into(), patterns: None, browser: false, flat }, target: backup_root.join(&stored) });
+                    entries.push(IndexEntry { user: None, item: "AdditionalFolders".into(), template: folder.clone(), stored: stored.to_string_lossy().to_string(), is_file: false, extra: None });
                 }
                 for file in &self.extra_files {
                     let stored = PathBuf::from("AdditionalFiles").join(drive_less(file));
                     tasks.push(Task { label: "Additional Files".into(), source: Source::File(file.into()), target: backup_root.join(&stored) });
-                    entries.push(IndexEntry { user: None, item: "AdditionalFiles".into(), template: file.clone(), stored: stored.to_string_lossy().to_string(), is_file: true });
+                    entries.push(IndexEntry { user: None, item: "AdditionalFiles".into(), template: file.clone(), stored: stored.to_string_lossy().to_string(), is_file: true, extra: None });
                 }
                 let pats = items::split_patterns(&self.wildcards);
                 if !pats.is_empty() {
                     let stored = PathBuf::from("AdditionalFiles").join("Search");
                     tasks.push(Task {
                         label: format!("Search files on system drive ({})", self.wildcards.trim()),
-                        source: Source::Dir { path: PathBuf::from(&self.source_drive), patterns: Some(pats), browser: false },
+                        source: Source::Dir { path: PathBuf::from(&self.source_drive), patterns: Some(pats), browser: false, flat: false },
                         target: backup_root.join(&stored),
                     });
-                    entries.push(IndexEntry { user: None, item: "AdditionalFiles".into(), template: "{D}".into(), stored: stored.to_string_lossy().to_string(), is_file: false });
+                    entries.push(IndexEntry { user: None, item: "AdditionalFiles".into(), template: "{D}".into(), stored: stored.to_string_lossy().to_string(), is_file: false, extra: None });
                 }
             }
             Mode::Restore => {
@@ -717,6 +819,7 @@ impl App {
                                 if self.links.iter().any(|(s, t)| s == u && t.eq_ignore_ascii_case(&me)) {
                                     let profile = system::profile_root(&self.system_drive, &me);
                                     set_wallpaper = Some(PathBuf::from(items::resolve(&entry.template, &profile, &self.system_drive)));
+                                    wallpaper_style = entry.extra.as_deref().and_then(|e| e.split_once(',')).map(|(s, t)| (s.to_string(), t.to_string()));
                                 }
                             }
                         }
@@ -734,7 +837,18 @@ impl App {
                                             let dir = PathBuf::from(items::resolve(&format!("{{P}}Documents\\SafeHarbor\\{}", entry.item), &profile, &self.system_drive));
                                             if self.restore_to_original
                                                 && t.eq_ignore_ascii_case(&me)
-                                                && matches!(g, items::Gen::WifiKeys | items::Gen::DesktopLayout | items::Gen::BrowserPasswords)
+                                                && matches!(
+                                                    g,
+                                                    items::Gen::WifiKeys
+                                                        | items::Gen::DesktopLayout
+                                                        | items::Gen::BrowserPasswords
+                                                        | items::Gen::MailPasswords
+                                                        | items::Gen::WindowsCredentials
+                                                        | items::Gen::MappedDrives
+                                                        | items::Gen::Accessibility
+                                                        | items::Gen::RdpHistory
+                                                        | items::Gen::Putty
+                                                )
                                             {
                                                 apply_after.push((g, dir.clone()));
                                             }
@@ -760,18 +874,21 @@ impl App {
                                 } else {
                                     PathBuf::from(items::resolve(&entry.template, "", &self.system_drive))
                                 };
-                                // Printers go back in once their folder is copied.
+                                // Printers go back in once their folder is copied; local policies get applied.
                                 if let Some(Kind::Generated(g)) = def.map(|d| d.kind) {
                                     if self.restore_to_original {
                                         apply_after.push((g, t.clone()));
                                     }
+                                }
+                                if entry.item == "LocalPolicies" && self.restore_to_original {
+                                    apply_after.push((items::Gen::LocalPolicies, t.clone()));
                                 }
                                 (vec![t], label_item.to_string())
                             }
                         };
                         let src = root.join(&entry.stored);
                         for target in targets {
-                            let source = if entry.is_file { Source::File(src.clone()) } else { Source::Dir { path: src.clone(), patterns: None, browser: false } };
+                            let source = if entry.is_file { Source::File(src.clone()) } else { Source::Dir { path: src.clone(), patterns: None, browser: false, flat: false } };
                             tasks.push(Task { label: label.clone(), source, target });
                         }
                     }
@@ -788,6 +905,9 @@ impl App {
                                     .join(Path::new(&src).file_name().unwrap_or_default());
                                 if dst_user.eq_ignore_ascii_case(&me) {
                                     set_wallpaper = Some(w.clone());
+                                    if self.can_gather(src_user) {
+                                        wallpaper_style = system::wallpaper_style();
+                                    }
                                 }
                                 w
                             } else {
@@ -802,7 +922,20 @@ impl App {
                 }
                 if !self.public_hidden() {
                     for item in &public_items {
-                        if let Kind::Report(_) = item.kind {
+                        if let Kind::Report(r) = item.kind {
+                            // The old PC's programs, as a page on this PC's Public Desktop.
+                            if r == items::Report::InstalledSoftware && self.can_read_old_software() {
+                                let user_hives = self
+                                    .links
+                                    .iter()
+                                    .map(|(s, _)| PathBuf::from(system::profile_root(&self.source_drive, s)).join("NTUSER.DAT"))
+                                    .collect();
+                                tasks.push(Task {
+                                    label: item.label.to_string(),
+                                    source: Source::OfflineSoftware { software_hive: self.old_software_hive(), user_hives },
+                                    target: PathBuf::from(items::resolve(&format!("{{D}}Users\\Public\\Desktop\\InstalledSoftwareList_{}.htm", date), "", &self.system_drive)),
+                                });
+                            }
                             continue;
                         }
                         for src in self.sources_not_covered("", item, &public_items) {
@@ -815,7 +948,8 @@ impl App {
                 }
                 for folder in &self.extra_folders {
                     let target = PathBuf::from(&self.system_drive).join(strip_drive(folder));
-                    tasks.push(Task { label: format!("Additional Folders - {}", folder), source: Source::Dir { path: folder.into(), patterns: None, browser: false }, target });
+                    let flat = self.extra_flat.contains(folder);
+                    tasks.push(Task { label: format!("Additional Folders - {}", folder), source: Source::Dir { path: folder.into(), patterns: None, browser: false, flat }, target });
                 }
                 for file in &self.extra_files {
                     let target = PathBuf::from(&self.system_drive).join(strip_drive(file));
@@ -853,6 +987,17 @@ impl App {
             index,
             set_wallpaper,
             apply_after,
+            wallpaper_style,
+            use_vss: self.settings.use_vss && self.is_admin,
+            verify_contents: self.settings.verify_contents,
+            copy_timeout: self.settings.copy_timeout_secs,
+            exclude_dir_names: if self.settings.exclude_folder_names_on { items::split_patterns(&self.settings.exclude_folder_names) } else { vec![] },
+            bookmarks_only: self.settings.bookmarks_only,
+            keep_logs: self.settings.keep_logs,
+            // Restore / transfer: the log also goes on the signed-in user's desktop.
+            desktop_log_dir: if self.mode != Mode::Backup && self.settings.desktop_logs { Some(system::my_desktop()) } else { None },
+            event_log: self.settings.event_log,
+            email: if self.settings.email.when == crate::settings::EmailWhen::Never { None } else { Some(self.settings.email.clone()) },
         }
     }
 
@@ -953,7 +1098,7 @@ impl App {
 /// download gigabytes), the Windows Fonts folder (on every PC, mostly Windows' own fonts) and
 /// Steam games (often hundreds of GB).
 pub fn is_opt_in(item: &ItemDef) -> bool {
-    matches!(item.category, Category::Security | Category::Cloud) || matches!(item.id, "Fonts" | "Steam")
+    matches!(item.category, Category::Security | Category::Cloud) || matches!(item.id, "Fonts" | "Steam" | "LocalPolicies")
 }
 
 /// A selected item that copies a whole folder, so anything inside it doesn't need its own copy.
@@ -965,15 +1110,15 @@ fn is_whole_folder(item: &ItemDef) -> bool {
 fn make_source(item: &ItemDef, path: &str) -> Source {
     let p = PathBuf::from(path);
     match item.kind {
-        Kind::Patterns(pats) => Source::Dir { path: p, patterns: Some(pats.iter().map(|s| s.to_string()).collect()), browser: false },
+        Kind::Patterns(pats) => Source::Dir { path: p, patterns: Some(pats.iter().map(|s| s.to_string()).collect()), browser: false, flat: false },
         Kind::File | Kind::Wallpaper => {
             if p.is_dir() {
-                Source::Dir { path: p, patterns: None, browser: item.browser }
+                Source::Dir { path: p, patterns: None, browser: item.browser, flat: false }
             } else {
                 Source::File(p)
             }
         }
-        Kind::Folder => Source::Dir { path: p, patterns: None, browser: item.browser },
+        Kind::Folder => Source::Dir { path: p, patterns: None, browser: item.browser, flat: false },
         Kind::Report(r) => Source::Report(r),
         Kind::Generated(g) => Source::Generated(g),
     }
