@@ -41,6 +41,17 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.modal = Some(Modal::Message("A copy is still running. Click Cancel (or press Esc), wait for it to stop, then close SafeHarbor.".into()));
         }
+        // After a restore with saved browser passwords: show how to import them (once per job).
+        let passwords = self.job.as_ref().and_then(|j| {
+            let p = j.progress.lock().unwrap();
+            if p.phase == Phase::Done { p.passwords_dir.clone() } else { None }
+        });
+        if let Some(dir) = passwords {
+            if !self.passwords_prompted && self.modal.is_none() {
+                self.passwords_prompted = true;
+                self.modal = Some(Modal::Passwords(dir));
+            }
+        }
         self.draw_modals(&ctx);
         if let Some(job) = &self.job {
             let p = job.progress.lock().unwrap();
@@ -532,11 +543,89 @@ impl App {
         let mut restart = false;
         let mut later = false;
         let busy = matches!(state, updater::State::Installing(_));
-        egui::Modal::new(egui::Id::unique("message")).show(ctx, |ui| {
-            ui.set_width(460.0);
+        // Buttons of the admin and passwords boxes.
+        let mut admin_yes = false;
+        let mut open_folder: Option<PathBuf> = None;
+        let mut open_page: Option<(&str, &str)> = None;
+        let mut delete_dir: Option<PathBuf> = None;
+        let own_buttons = matches!(modal, Modal::AdminPrompt | Modal::Passwords(_));
+        let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(18)).corner_radius(CornerRadius::same(10));
+        egui::Modal::new(egui::Id::unique("message")).frame(frame).show(ctx, |ui| {
+            ui.set_width(if own_buttons { 520.0 } else { 460.0 });
             match modal {
                 Modal::Message(m) => {
                     ui.label(egui::RichText::new(m).font(font(17.0)));
+                }
+                Modal::AdminPrompt => {
+                    ui.label(egui::RichText::new("SafeHarbor isn't running as administrator").font(theme::bold(19.0)));
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("Without administrator rights:").font(font(15.5)));
+                    for line in [
+                        "Other users' files can't be backed up or restored (Windows blocks their folders)",
+                        "Files that Windows or other programs have locked may be skipped",
+                        "Printers (drivers & settings) can't be saved or put back",
+                        "Wi-Fi networks are restored for you only, not every account on the PC",
+                    ] {
+                        ui.label(egui::RichText::new(format!("  \u{2022}  {line}")).font(font(15.0)));
+                    }
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("Restart SafeHarbor as administrator?").font(theme::bold(16.0)));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(egui::RichText::new("   No   ").font(font(16.0)))).clicked() {
+                            close = true;
+                        }
+                        ui.add_space(6.0);
+                        let yes = egui::Button::new(egui::RichText::new("   Yes   ").font(theme::bold(16.0)).color(Color32::WHITE)).fill(ACCENT);
+                        if ui.add(yes).clicked() {
+                            admin_yes = true;
+                        }
+                    });
+                }
+                Modal::Passwords(dir) => {
+                    let files: Vec<String> = std::fs::read_dir(dir)
+                        .map(|rd| {
+                            rd.flatten()
+                                .map(|e| e.file_name().to_string_lossy().to_string())
+                                .filter(|n| n.to_lowercase().ends_with(".csv"))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let has = |prefix: &str| files.iter().any(|f| f.to_lowercase().starts_with(prefix));
+                    ui.label(egui::RichText::new("Import the saved browser passwords").font(theme::bold(19.0)));
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Browsers don't let other programs add passwords, so import each file in its browser:").font(font(15.0)));
+                    ui.add_space(4.0);
+                    for f in &files {
+                        ui.label(egui::RichText::new(format!("  \u{2022}  {f}")).font(font(14.5)));
+                    }
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("Chrome: on the page that opens, click Import passwords and pick the Chrome file. Edge: on its page, open the \u{22EF} menu, choose Import passwords and pick the Edge file. Brave and Vivaldi: Settings, Passwords, Import.").font(font(14.5)));
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("The files hold passwords in plain text: delete them once you've imported them.").font(font(14.5)).color(WARN));
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(egui::RichText::new("Open the folder").font(font(15.0))).clicked() {
+                            open_folder = Some(dir.clone());
+                        }
+                        if has("chrome") && ui.button(egui::RichText::new("Open Chrome's page").font(font(15.0))).clicked() {
+                            open_page = Some(("chrome", "chrome://password-manager/settings"));
+                        }
+                        if has("edge") && ui.button(egui::RichText::new("Open Edge's page").font(font(15.0))).clicked() {
+                            open_page = Some(("msedge", "edge://settings/passwords"));
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let del = egui::Button::new(egui::RichText::new(" I've imported them: delete the files ").font(font(15.0)).color(Color32::WHITE)).fill(ERR);
+                        if ui.add(del).clicked() {
+                            delete_dir = Some(dir.clone());
+                        }
+                        ui.add_space(6.0);
+                        if ui.button(egui::RichText::new("  Close  ").font(font(15.0))).clicked() {
+                            close = true;
+                        }
+                    });
                 }
                 Modal::About => {
                     ui.horizontal(|ui| {
@@ -564,11 +653,33 @@ impl App {
                     }
                 }
             }
-            ui.add_space(10.0);
-            if !busy && ui.button(egui::RichText::new("   OK   ").font(font(16.0))).clicked() {
-                close = true;
+            if !own_buttons {
+                ui.add_space(10.0);
+                if !busy && ui.button(egui::RichText::new("   OK   ").font(font(16.0))).clicked() {
+                    close = true;
+                }
             }
         });
+        if admin_yes {
+            if system::relaunch_as_admin() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            close = true;
+        }
+        if let Some(d) = open_folder {
+            system::open_path(&d);
+        }
+        if let Some((browser, url)) = open_page {
+            system::open_in_browser(browser, url);
+        }
+        if let Some(d) = delete_dir {
+            let text = match std::fs::remove_dir_all(&d) {
+                Ok(()) => "The password files were deleted.".to_string(),
+                Err(e) => format!("Couldn't delete \"{}\" ({}). Delete it by hand.", d.display(), e),
+            };
+            self.modal = Some(Modal::Message(text));
+            return;
+        }
         let repaint = {
             let c = ctx.clone();
             move || c.request_repaint()

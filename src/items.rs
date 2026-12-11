@@ -87,6 +87,8 @@ pub enum Gen {
     BrowserPasswords,
     /// Where the desktop icons are placed (`.reg` export of Explorer's desktop layout).
     DesktopLayout,
+    /// The PC's printers with their drivers, ports and settings (Windows' PrintBrm migration file).
+    Printers,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -267,7 +269,19 @@ pub static CATALOG: &[ItemDef] = &[
     user("OutlookRules", "Outlook rules, templates & send/receive settings", Email, &["{P}AppData\\Roaming\\Microsoft\\Outlook"], false, ("OR", BLUE)),
     // ---- Office ----
     user("WordStartup", "Microsoft Word startup folder", Office, &["{P}AppData\\Roaming\\Microsoft\\Word\\STARTUP"], false, ("W", BLUE)),
-    user("OfficeCustomUI", "Office ribbon & QuickAccess customizations", Office, &["{P}AppData\\Local\\Microsoft\\Office"], false, ("Of", ORA)),
+    // Only the *.officeUI files: the rest of this folder is Office's own cache (gigabytes, and
+    // Office rewrites it while it runs).
+    ItemDef {
+        id: "OfficeCustomUI",
+        label: "Office ribbon & Quick Access customizations",
+        category: Office,
+        scope: Scope::User,
+        kind: Kind::Patterns(&["*.officeUI"]),
+        paths: &["{P}AppData\\Local\\Microsoft\\Office"],
+        default_on: false,
+        browser: false,
+        icon: ("Of", ORA),
+    },
     user("Templates", "Documents templates", Office, &["{P}AppData\\Roaming\\Microsoft\\Templates"], true, ("Tp", BLUE)),
     ItemDef {
         id: "WordDictionaries",
@@ -381,6 +395,17 @@ pub static CATALOG: &[ItemDef] = &[
     },
     public("Steam", "Steam downloads", &["{D}Program Files (x86)\\Steam\\steamapps"], ("St", BLUE)),
     public("FileZillaServer", "FileZilla Server settings", &["{D}ProgramData\\filezilla-server", "{D}Program Files (x86)\\FileZilla Server"], ("FS", RED)),
+    ItemDef {
+        id: "PrinterSetup",
+        label: "Printers (drivers & settings)",
+        category: Public,
+        scope: Scope::Public,
+        kind: Kind::Generated(Gen::Printers),
+        paths: &[],
+        default_on: true,
+        browser: false,
+        icon: ("Pr", BLUE),
+    },
     ItemDef {
         id: "SoftwareList",
         label: "Installed software list",

@@ -263,6 +263,8 @@ pub struct Progress {
     pub quit_requested: bool,
     /// Files that could not be copied (or didn't match the original afterwards): label, source, target.
     pub failed: Vec<(String, PathBuf, PathBuf)>,
+    /// Restore: the folder holding saved browser passwords, ready to import into the browsers.
+    pub passwords_dir: Option<PathBuf>,
 }
 
 impl Default for Progress {
@@ -285,6 +287,7 @@ impl Default for Progress {
             log_file: None,
             quit_requested: false,
             failed: Vec::new(),
+            passwords_dir: None,
         }
     }
 }
@@ -319,6 +322,8 @@ struct Ctx {
     answers: Receiver<Answer>,
     repaint: Box<dyn Fn() + Send>,
     html: Vec<LogLine>,
+    /// Why the last copy attempt failed (shown in the log).
+    last_error: Option<String>,
 }
 
 impl Ctx {
@@ -372,7 +377,7 @@ pub fn start(spec: JobSpec, repaint: impl Fn() + Send + 'static) -> JobHandle {
     let progress = Arc::new(Mutex::new(Progress::default()));
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut ctx = Ctx { p: progress.clone(), cancel: cancel.clone(), answers: rx, repaint: Box::new(repaint), html: Vec::new() };
+    let mut ctx = Ctx { p: progress.clone(), cancel: cancel.clone(), answers: rx, repaint: Box::new(repaint), html: Vec::new(), last_error: None };
     std::thread::spawn(move || run(spec, &mut ctx));
     JobHandle { progress, cancel, answers: tx }
 }
@@ -580,11 +585,13 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
         let result = match r {
             Report::InstalledSoftware => {
                 ctx.log(Level::Info, "Exporting installed software list");
-                system::installed_software_csv()
+                system::installed_software_csv().map(|csv| {
+                    report_html("Installed software", &["Name", "Version", "Publisher", "Installed on"], &csv, Some(3))
+                })
             }
             Report::Printers => {
                 ctx.log(Level::Info, "Exporting printers list");
-                system::printers_csv()
+                system::printers_csv().map(|csv| report_html("Printers", &["Name", "Driver", "Port", "Network", "Shared"], &csv, None))
             }
         };
         match result {
@@ -623,6 +630,18 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
     if !ctx.cancelled() {
         for (g, dir) in &spec.apply_after {
             if !dir.is_dir() {
+                continue;
+            }
+            // Browsers don't let other programs add passwords: the files are handed to the
+            // person to import (SafeHarbor shows how once the job is done).
+            if *g == Gen::BrowserPasswords {
+                let has_csv = fs::read_dir(dir)
+                    .map(|rd| rd.flatten().any(|e| e.path().extension().map(|x| x.eq_ignore_ascii_case("csv")).unwrap_or(false)))
+                    .unwrap_or(false);
+                if has_csv {
+                    ctx.log(Level::Info, format!("Browser passwords are ready to import from \"{}\"", dir.display()));
+                    ctx.p.lock().unwrap().passwords_dir = Some(dir.clone());
+                }
                 continue;
             }
             match system::apply_restored(*g, dir) {
@@ -740,6 +759,12 @@ fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists)
         skip(ctx, job, &label);
         return;
     }
+    // Programs (Office, browsers...) delete their own temporary files while a backup runs; a file
+    // that's gone since the list was made isn't a failure.
+    if source_gone(&job.src) {
+        vanished(ctx, job, &label);
+        return;
+    }
     let mut dst = job.dst.clone();
     if dst.exists() {
         let mut choice = *policy;
@@ -850,12 +875,13 @@ fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists)
         }
         return;
     }
-    // Failed.
-    if !job.src.exists() {
-        ctx.log(Level::Error, format!("Unable to find source file \"{}\"", job.src.display()));
-    } else {
-        ctx.log(Level::Error, format!("Copy failed. Skipping to next file \"{}\"", job.src.display()));
+    // Failed (unless the file was deleted in the meantime).
+    if source_gone(&job.src) {
+        vanished(ctx, job, &label);
+        return;
     }
+    let why = ctx.last_error.take().map(|e| format!(" ({})", e)).unwrap_or_default();
+    ctx.log(Level::Error, format!("Copy failed{}. Skipping to next file \"{}\"", why, job.src.display()));
     {
         let mut p = ctx.p.lock().unwrap();
         p.failed_files += 1;
@@ -877,6 +903,20 @@ fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists)
             }
         }
     }
+}
+
+/// The file no longer exists (as opposed to existing but being unreadable).
+fn source_gone(src: &Path) -> bool {
+    matches!(fs::metadata(src), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// A file that was deleted after the list was made: noted in the log, counted as finished.
+fn vanished(ctx: &mut Ctx, job: &FileJob, label: &str) {
+    ctx.log(Level::Info, format!("{}: Skipped \"{}\" (deleted while the copy was running)", label, job.src.display()));
+    let mut p = ctx.p.lock().unwrap();
+    p.copied_files += 1;
+    p.skipped_bytes += job.size;
+    p.done_bytes = p.finished_bytes();
 }
 
 fn skip(ctx: &mut Ctx, job: &FileJob, label: &str) {
@@ -949,7 +989,13 @@ fn same_drive(a: &Path, b: &Path) -> bool {
 /// One copy attempt. Returns true when the target exists afterwards.
 fn try_copy(ctx: &mut Ctx, src: &Path, dst: &Path, size: u64) -> bool {
     if size <= PROGRESS_COPY_THRESHOLD {
-        return fs::copy(src, dst).is_ok() && dst.exists();
+        return match fs::copy(src, dst) {
+            Ok(_) => dst.exists(),
+            Err(e) => {
+                ctx.last_error = Some(e.to_string());
+                false
+            }
+        };
     }
     let result = (|| -> std::io::Result<bool> {
         let mut input = fs::File::open(src)?;
@@ -987,7 +1033,12 @@ fn try_copy(ctx: &mut Ctx, src: &Path, dst: &Path, size: u64) -> bool {
     })();
     match result {
         Ok(true) => dst.exists(),
-        _ => {
+        Ok(false) => {
+            let _ = fs::remove_file(dst);
+            false
+        }
+        Err(e) => {
+            ctx.last_error = Some(e.to_string());
             let _ = fs::remove_file(dst);
             false
         }
@@ -1010,6 +1061,114 @@ fn copy_folder_dates(src: &Path, dst: &Path) {
 
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// Read CSV text as PowerShell's ConvertTo-Csv writes it (quoted fields, "" for a quote).
+fn parse_csv(text: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, quoted) {
+            ('"', true) if chars.peek() == Some(&'"') => {
+                field.push('"');
+                chars.next();
+            }
+            ('"', _) => quoted = !quoted,
+            (',', false) => row.push(std::mem::take(&mut field)),
+            ('\r', false) => {}
+            ('\n', false) => {
+                row.push(std::mem::take(&mut field));
+                if row.iter().any(|f| !f.is_empty()) {
+                    rows.push(std::mem::take(&mut row));
+                } else {
+                    row.clear();
+                }
+            }
+            _ => field.push(c),
+        }
+    }
+    row.push(field);
+    if row.iter().any(|f| !f.is_empty()) {
+        rows.push(row);
+    }
+    rows
+}
+
+/// A report (installed software, printers) as a web page: a styled table with a search box.
+/// The first CSV row (PowerShell's column names) is replaced by `headers`. `date_col` holds
+/// dates written as yyyymmdd, shown as yyyy-mm-dd.
+fn report_html(title: &str, headers: &[&str], csv: &str, date_col: Option<usize>) -> String {
+    let mut rows = parse_csv(csv);
+    if !rows.is_empty() {
+        rows.remove(0);
+    }
+    let computer = html_escape(&system::computer_name());
+    let date = chrono::Local::now().format("%Y-%m-%d %H:%M");
+    let mut h = String::new();
+    h.push_str("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
+    h.push_str(&format!("<title>{} - {}</title>", html_escape(title), computer));
+    h.push_str(
+        "<style>\
+         body{font-family:'Segoe UI',Arial,sans-serif;background:#1C6E8C;color:#15303D;margin:0}\
+         header{background:linear-gradient(#0E3A5C,#1C6E8C);color:#fff;padding:18px 24px 14px}\
+         h1{margin:0;font-weight:600;font-size:26px}\
+         .meta{opacity:.85;margin-top:4px;font-size:14px}\
+         main{padding:0 24px 24px}\
+         .card{background:#F5F9FB;border-radius:10px;padding:14px;box-shadow:0 2px 10px rgba(0,0,0,.15)}\
+         input{width:100%;box-sizing:border-box;padding:9px 12px;font-size:15px;border:1px solid #B5C7CF;border-radius:6px;margin-bottom:12px}\
+         table{border-collapse:collapse;width:100%;font-size:14px;background:#fff;border-radius:6px;overflow:hidden}\
+         th{background:#179E8E;color:#fff;text-align:left;padding:8px 10px;font-weight:600;position:sticky;top:0}\
+         td{padding:7px 10px;border-bottom:1px solid #E3ECF0;vertical-align:top}\
+         tr:nth-child(even) td{background:#F3F8FA}\
+         tr:hover td{background:#E2F3F1}\
+         .count{color:#5B707A;font-size:13px;margin:10px 2px 0}\
+         @media print{body{background:#fff}header{background:#fff;color:#000}input{display:none}.card{box-shadow:none}}\
+         </style></head><body>",
+    );
+    h.push_str(&format!(
+        "<header><h1>{}</h1><div class=\"meta\">{} &middot; {} &middot; saved by SafeHarbor</div></header><main><div class=\"card\">",
+        html_escape(title),
+        computer,
+        date
+    ));
+    h.push_str("<input id=\"q\" type=\"search\" placeholder=\"Search...\" oninput=\"f()\"><table><thead><tr>");
+    for c in headers {
+        h.push_str(&format!("<th>{}</th>", html_escape(c)));
+    }
+    h.push_str("</tr></thead><tbody id=\"b\">");
+    for row in &rows {
+        h.push_str("<tr>");
+        for i in 0..headers.len() {
+            let mut v = row.get(i).cloned().unwrap_or_default();
+            if Some(i) == date_col && v.len() == 8 && v.chars().all(|c| c.is_ascii_digit()) {
+                v = format!("{}-{}-{}", &v[0..4], &v[4..6], &v[6..8]);
+            }
+            h.push_str(&format!("<td>{}</td>", html_escape(&v)));
+        }
+        h.push_str("</tr>");
+    }
+    h.push_str(&format!("</tbody></table><div class=\"count\" id=\"n\">{} items</div></div></main>", rows.len()));
+    // The same list as data, for other tools (like the CG Toolbox) to read without parsing the table:
+    // <script type="application/json" id="safeharbor-data">{"report":..., "computer":..., "columns":[...], "rows":[[...]]}</script>
+    let data = serde_json::json!({
+        "report": title,
+        "computer": system::computer_name(),
+        "date": date.to_string(),
+        "columns": headers,
+        "rows": rows.iter().map(|r| (0..headers.len()).map(|i| r.get(i).cloned().unwrap_or_default()).collect::<Vec<_>>()).collect::<Vec<_>>(),
+    });
+    // "</" can't appear inside a script block, so it's written as "<\/" (still valid JSON).
+    let json = data.to_string().replace("</", "<\\/");
+    h.push_str(&format!("<script type=\"application/json\" id=\"safeharbor-data\">{}</script>", json));
+    h.push_str(
+        "<script>function f(){var q=document.getElementById('q').value.toLowerCase(),n=0;\
+         document.querySelectorAll('#b tr').forEach(function(r){var s=r.textContent.toLowerCase().indexOf(q)>=0;r.style.display=s?'':'none';if(s)n++;});\
+         document.getElementById('n').textContent=n+' items';}</script></body></html>",
+    );
+    h
 }
 
 /// Save the log as a web page: `Backup_Log_-_yyyy-mm-dd_-_hh-nn-ss.htm`.
@@ -1173,6 +1332,55 @@ mod tests {
         assert!(base.join("out").join("p.jpg").exists());
         assert_eq!(p.total_files, 1);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Files deleted after the list was made are skipped, not counted as failures.
+    #[test]
+    fn deleted_while_copying_is_not_a_failure() {
+        let base = std::env::temp_dir().join(format!("sh_gone_{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(tx);
+        let mut ctx = Ctx {
+            p: Arc::new(Mutex::new(Progress::default())),
+            cancel: Arc::new(AtomicBool::new(false)),
+            answers: rx,
+            repaint: Box::new(|| {}),
+            html: Vec::new(),
+            last_error: None,
+        };
+        let spec = spec_for(Mode::Backup, &base, &base.join("out"));
+        let job = FileJob { src: base.join("gone.tmp"), dst: base.join("out").join("gone.tmp"), size: 5000, label_idx: 0 };
+        let mut policy = OnExists::Overwrite;
+        copy_one(&spec, &mut ctx, &job, &mut policy);
+        let p = ctx.p.lock().unwrap().clone();
+        assert_eq!(p.failed_files, 0);
+        assert!(p.failed.is_empty());
+        assert_eq!(p.skipped_bytes, 5000);
+        assert_eq!(p.errors, 0);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn csv_reports_become_tables() {
+        let csv = "\"DisplayName\",\"DisplayVersion\",\"Publisher\",\"InstallDate\"\r\n\"7-Zip 23.01 (x64)\",\"23.01\",\"Igor Pavlov\",\"20240105\"\r\n\"Say \"\"hi\"\", <b>\",\"1,2\",\"\",\"\"\r\n";
+        let rows = parse_csv(csv);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2][0], "Say \"hi\", <b>");
+        assert_eq!(rows[2][1], "1,2");
+        let html = report_html("Installed software", &["Name", "Version", "Publisher", "Installed on"], csv, Some(3));
+        assert!(html.contains("<td>7-Zip 23.01 (x64)</td>"));
+        assert!(html.contains("<td>2024-01-05</td>"));
+        assert!(html.contains("Say &quot;hi&quot;, &lt;b&gt;"));
+        assert!(html.contains("2 items"));
+        assert!(!html.contains("<td>DisplayName</td>"));
+        // The embedded data block reads back as JSON.
+        let start = html.find("id=\"safeharbor-data\">").unwrap() + "id=\"safeharbor-data\">".len();
+        let end = start + html[start..].find("</script>").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&html[start..end]).unwrap();
+        assert_eq!(v["rows"][0][0], "7-Zip 23.01 (x64)");
+        assert_eq!(v["rows"][1][0], "Say \"hi\", <b>");
+        assert_eq!(v["columns"][0], "Name");
     }
 
     /// Skipped files count as finished, so the progress bar reaches the end and never goes back.

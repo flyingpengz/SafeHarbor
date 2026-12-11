@@ -268,8 +268,36 @@ pub fn apply_restored(g: crate::items::Gen, dir: &Path) -> Result<String, String
                 Err("Desktop icon positions: Windows didn't accept the saved layout".into())
             }
         }
+        Gen::Printers => {
+            let file = dir.join("printers.printerExport");
+            if !file.is_file() {
+                return Ok("Printers: none in the backup".into());
+            }
+            if !is_admin() {
+                return Err("Printers: SafeHarbor needs to run as administrator to put the printers back. Restart it as administrator and restore again (see HOW TO RESTORE.txt to do it by hand)".into());
+            }
+            let out = hidden(Command::new(printbrm()).args(["-R", "-F"]).arg(&file).args(["-O", "FORCE"])).output().map_err(|e| format!("Printers: {e}"))?;
+            if out.status.success() {
+                Ok("Printers put back with their drivers, ports and settings".into())
+            } else {
+                Err(format!("Printers: Windows couldn't put all of them back ({}). A driver from a different kind of PC (32-bit or ARM) has to be installed by hand", output_tail(&out)))
+            }
+        }
         _ => Ok(String::new()),
     }
+}
+
+/// Windows' own printer migration tool (the one behind "Printer Migration").
+fn printbrm() -> PathBuf {
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    Path::new(&windir).join("System32").join("spool").join("tools").join("PrintBrm.exe")
+}
+
+/// The last few lines a command printed (for the log when it fails).
+fn output_tail(out: &std::process::Output) -> String {
+    let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let lines: Vec<&str> = text.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+    lines[lines.len().saturating_sub(3)..].join(" / ")
 }
 
 /// Make a picture the signed-in user's desktop background.
@@ -326,6 +354,18 @@ pub fn play_sound() {
 /// Shut the computer down after 60 seconds (`shutdown /a` cancels it).
 pub fn shutdown() {
     let _ = hidden(Command::new("shutdown").args(["/s", "/t", "60", "/c", "SafeHarbor finished. Shutting down in 60 seconds."])).spawn();
+}
+
+/// Opens a page in a given browser (`chrome`, `msedge`...), for its own settings pages.
+pub fn open_in_browser(browser: &str, url: &str) {
+    #[cfg(windows)]
+    {
+        let _ = hidden(Command::new("cmd").args(["/c", "start", "", browser, url])).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (browser, url);
+    }
 }
 
 /// Opens a web page in the default browser.
@@ -409,6 +449,27 @@ pub fn gather(g: crate::items::Gen) -> Result<PathBuf, String> {
         }
         Gen::BrowserPasswords => {
             crate::creds::export_browser_passwords(&dir)?;
+        }
+        Gen::Printers => {
+            let tool = printbrm();
+            if !tool.is_file() {
+                return Err("Windows' printer migration tool (PrintBrm) isn't on this PC".into());
+            }
+            if !is_admin() {
+                return Err("saving printers needs SafeHarbor to run as administrator".into());
+            }
+            let file = dir.join("printers.printerExport");
+            let out = hidden(Command::new(&tool).args(["-B", "-F"]).arg(&file).args(["-O", "FORCE"])).output().map_err(|e| e.to_string())?;
+            if !file.is_file() {
+                return Err(format!("Windows couldn't save the printers ({})", output_tail(&out)));
+            }
+            let _ = std::fs::write(
+                dir.join("HOW TO RESTORE.txt"),
+                "SafeHarbor puts these printers back automatically when it restores this backup as administrator.\r\n\r\n\
+                 To do it by hand, open a Command Prompt as administrator and run:\r\n\
+                 %WINDIR%\\System32\\spool\\tools\\PrintBrm.exe -R -F printers.printerExport -O FORCE\r\n\
+                 (run it from this folder, or give the full path to printers.printerExport)\r\n",
+            );
         }
         Gen::DesktopLayout => {
             if reg_export(r"HKCU\Software\Microsoft\Windows\Shell\Bags\1\Desktop", &dir.join("desktop_icon_layout.reg")) {

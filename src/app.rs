@@ -43,6 +43,10 @@ impl Tab {
 pub enum Modal {
     Message(String),
     About,
+    /// At start, when not running as administrator: what won't work, and No / Yes to restart.
+    AdminPrompt,
+    /// After a restore: import the saved browser passwords, then delete the files.
+    Passwords(PathBuf),
     /// New release found on GitHub: install it or not.
     Update,
 }
@@ -110,6 +114,8 @@ pub struct App {
     pub editing_path: Option<(String, &'static str)>,
     /// The last job started, so its failed files can be retried.
     pub last_spec: Option<JobSpec>,
+    /// The "import your browser passwords" box was already shown for the current job.
+    pub passwords_prompted: bool,
 }
 
 impl App {
@@ -129,14 +135,18 @@ impl App {
             let ctx = cc.egui_ctx.clone();
             crate::updater::check_in_background(&update, move || ctx.request_repaint());
         }
+        let is_admin = system::is_admin();
         App {
+            // Not an administrator: say what won't work and offer to restart as one.
+            modal: if !is_admin && screenshot.is_none() { Some(Modal::AdminPrompt) } else { None },
             update,
             update_dismissed: false,
             editing_path: None,
             last_spec: None,
+            passwords_prompted: false,
             screen: Screen::Welcome,
             mode: Mode::Backup,
-            is_admin: system::is_admin(),
+            is_admin,
             source_drive: system_drive.clone(),
             system_drive: system_drive.clone(),
             drives,
@@ -178,7 +188,6 @@ impl App {
             on_exists: settings.on_exists,
             job: None,
             apply_to_all: false,
-            modal: None,
             settings,
             screenshot: screenshot.map(|path| ScreenshotState { path, frames: 0, requested: false, image: Arc::new(Mutex::new(None)) }),
         }
@@ -281,6 +290,8 @@ impl App {
     pub fn item_found(&mut self, user: &str, item: &'static ItemDef) -> bool {
         if let Kind::Generated(_) = item.kind {
             match self.mode {
+                // Printers: the whole PC's, from the running Windows, and only as administrator.
+                Mode::Backup if item.scope == Scope::Public => return self.is_admin && self.source_drive.eq_ignore_ascii_case(&self.system_drive),
                 // Gathered from the running Windows for the signed-in user only.
                 Mode::Backup => return self.can_gather(user),
                 // In a restore it's found when the backup has it (checked below).
@@ -365,6 +376,18 @@ impl App {
             return;
         }
         if page == "welcome" {
+            return;
+        }
+        if page == "admin" {
+            self.modal = Some(Modal::AdminPrompt);
+            return;
+        }
+        if page == "passwords" {
+            let dir = std::env::temp_dir().join("SafeHarbor-preview-passwords");
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join("Chrome_Default.csv"), "");
+            let _ = std::fs::write(dir.join("Edge_Default.csv"), "");
+            self.modal = Some(Modal::Passwords(dir));
             return;
         }
         if page == "update" {
@@ -564,10 +587,26 @@ impl App {
                     }
                 }
                 for item in &public_items {
+                    if let Kind::Generated(g) = item.kind {
+                        // Printers: saved from the running Windows (not from another PC's drive).
+                        if !self.source_drive.eq_ignore_ascii_case(&self.system_drive) {
+                            continue;
+                        }
+                        let stored = PathBuf::from("Public").join(item.id);
+                        tasks.push(Task { label: item.label.to_string(), source: Source::Generated(g), target: backup_root.join(&stored) });
+                        entries.push(IndexEntry {
+                            user: None,
+                            item: item.id.to_string(),
+                            template: format!("{{D}}Users\\Public\\Documents\\SafeHarbor\\{}", item.id),
+                            stored: stored.to_string_lossy().to_string(),
+                            is_file: false,
+                        });
+                        continue;
+                    }
                     if let Kind::Report(r) = item.kind {
                         let name = match r {
-                            items::Report::InstalledSoftware => format!("InstalledSoftwareList_{}.csv", date),
-                            items::Report::Printers => format!("PrintersList_{}.csv", date),
+                            items::Report::InstalledSoftware => format!("InstalledSoftwareList_{}.htm", date),
+                            items::Report::Printers => format!("PrintersList_{}.htm", date),
                         };
                         let stored = PathBuf::from("Public").join("Reports").join(&name);
                         tasks.push(Task { label: item.label.to_string(), source: Source::Report(r), target: backup_root.join(&stored) });
@@ -668,7 +707,7 @@ impl App {
                                             let dir = PathBuf::from(items::resolve(&format!("{{P}}Documents\\SafeHarbor\\{}", entry.item), &profile, &self.system_drive));
                                             if self.restore_to_original
                                                 && t.eq_ignore_ascii_case(&me)
-                                                && matches!(g, items::Gen::WifiKeys | items::Gen::DesktopLayout)
+                                                && matches!(g, items::Gen::WifiKeys | items::Gen::DesktopLayout | items::Gen::BrowserPasswords)
                                             {
                                                 apply_after.push((g, dir.clone()));
                                             }
@@ -694,6 +733,12 @@ impl App {
                                 } else {
                                     PathBuf::from(items::resolve(&entry.template, "", &self.system_drive))
                                 };
+                                // Printers go back in once their folder is copied.
+                                if let Some(Kind::Generated(g)) = def.map(|d| d.kind) {
+                                    if self.restore_to_original {
+                                        apply_after.push((g, t.clone()));
+                                    }
+                                }
                                 (vec![t], label_item.to_string())
                             }
                         };
@@ -807,6 +852,7 @@ impl App {
         self.settings.save();
         let c = ctx.clone();
         self.last_spec = Some(spec.clone());
+        self.passwords_prompted = false;
         self.job = Some(engine::start(spec, move || c.request_repaint()));
         self.apply_to_all = false;
         self.screen = Screen::Job;

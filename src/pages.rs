@@ -200,12 +200,17 @@ impl App {
             return;
         }
         if let Kind::Generated(g) = item.kind {
-            let note = match (self.mode, found) {
-                (Mode::Restore, true) if matches!(g, crate::items::Gen::WifiKeys | crate::items::Gen::DesktopLayout) => "Put back automatically for the signed-in user",
-                (Mode::Restore, true) => "Restored to Documents\\SafeHarbor",
-                (Mode::Restore, false) => "Not in this backup",
-                (_, true) => "Saved from this PC when the backup runs",
-                (_, false) => "Only for the user signed in to this PC",
+            use crate::items::Gen;
+            let note = match (self.mode, found, g) {
+                (Mode::Restore, true, Gen::Printers) => "Put back automatically (needs administrator)",
+                (Mode::Restore, true, Gen::WifiKeys | Gen::DesktopLayout) => "Put back automatically for the signed-in user",
+                (Mode::Restore, true, Gen::BrowserPasswords) => "Ready to import into the browsers after the restore",
+                (Mode::Restore, true, _) => "Restored to Documents\\SafeHarbor",
+                (Mode::Restore, false, _) => "Not in this backup",
+                (_, true, _) => "Saved from this PC when the backup runs",
+                (_, false, Gen::Printers) if !self.is_admin => "Needs SafeHarbor running as administrator",
+                (_, false, Gen::Printers) => "Only from the Windows that's running now",
+                (_, false, _) => "Only for the user signed in to this PC",
             };
             painter.text(path_rect.min + vec2(4.0, path_rect.height() / 2.0), Align2::LEFT_CENTER, note, font(14.5), if found { INK_MUTED } else { GHOST_TEXT });
             return;
@@ -665,7 +670,8 @@ impl App {
             let ctx = ui.ctx().clone();
             let mut answer: Option<Answer> = None;
             let mut apply_to_all = self.apply_to_all;
-            egui::Modal::new(egui::Id::unique("prompt")).show(&ctx, |ui| {
+            let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(18)).corner_radius(egui::CornerRadius::same(10));
+            egui::Modal::new(egui::Id::unique("prompt")).frame(frame).show(&ctx, |ui| {
                 ui.set_width(540.0);
                 match &prompt {
                     Prompt::Exists { target, source_info, target_info } => {
