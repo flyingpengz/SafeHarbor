@@ -493,10 +493,11 @@ impl App {
             });
         });
         let mut add_account = false;
+        let mut refresh_targets = false;
         let can_add = self.is_admin;
         ui.scope_builder(UiBuilder::new().max_rect(Rect::from_min_size(p.min + vec2(half + 4.0, 34.0), vec2(half - 56.0, 29.0))), |ui| {
             let shown = targets.get(link_dst).cloned().unwrap_or_default();
-            ComboBox::from_id_salt("link_dst").width(half - 64.0).selected_text(egui::RichText::new(shown).font(font(16.0))).show_ui(ui, |ui| {
+            let combo = ComboBox::from_id_salt("link_dst").width(half - 64.0).selected_text(egui::RichText::new(shown).font(font(16.0))).show_ui(ui, |ui| {
                 for (i, s) in targets.iter().enumerate() {
                     ui.selectable_value(&mut link_dst, i, s);
                 }
@@ -507,6 +508,10 @@ impl App {
                     add_account = true;
                 }
             });
+            // Opening the list re-reads the accounts (one added in Settings, or by signing in once).
+            if combo.response.clicked() {
+                refresh_targets = true;
+            }
         });
         if add_account {
             self.new_user = crate::app::NewUserForm::default();
@@ -525,6 +530,10 @@ impl App {
                     self.reset_job_state();
                 }
             }
+        }
+        // After the picks above are settled (the refresh keeps the same account picked).
+        if refresh_targets {
+            self.refresh_local_profiles();
         }
 
         // Summary of links: from y=180 down to just above the buttons.

@@ -481,6 +481,7 @@ impl App {
             self.source_drive = self.system_drive.clone();
         }
         self.refresh_profiles();
+        self.refresh_local_profiles();
         if mode == Mode::Restore {
             let loc = self.backup_location.clone();
             self.scan_backups(&loc);
@@ -501,6 +502,13 @@ impl App {
             self.links.clear();
         }
         self.link_src = 0;
+    }
+
+    /// Re-read the accounts on this PC (the "To user on this PC" list), keeping the same one picked.
+    pub fn refresh_local_profiles(&mut self) {
+        let picked = self.local_profiles.get(self.link_dst).cloned();
+        self.local_profiles = system::list_profiles(&self.system_drive);
+        self.link_dst = picked.and_then(|p| self.local_profiles.iter().position(|l| l.eq_ignore_ascii_case(&p))).unwrap_or(0);
     }
 
     pub fn scan_backups(&mut self, folder: &str) {
@@ -888,16 +896,22 @@ impl App {
             self.new_user.error = "The two passwords don't match.".into();
             return;
         }
-        match system::create_local_user(&f.name, &f.password, f.admin) {
-            Ok(folder) => {
-                self.local_profiles = system::list_profiles(&self.system_drive);
+        let result = system::create_local_user(&f.name, &f.password, f.admin);
+        // Even when something went wrong part-way, the account (or its folder) may exist now.
+        self.refresh_local_profiles();
+        match result {
+            Ok((folder, existed)) => {
                 if !self.local_profiles.iter().any(|p| p.eq_ignore_ascii_case(&folder)) {
                     self.local_profiles.push(folder.clone());
                 }
                 if let Some(i) = self.local_profiles.iter().position(|p| p.eq_ignore_ascii_case(&folder)) {
                     self.link_dst = i;
                 }
-                let mut text = format!("The account \"{}\" was created", f.name.trim());
+                let mut text = if existed {
+                    format!("The account \"{}\" was already on this PC; its user folder is ready", f.name.trim())
+                } else {
+                    format!("The account \"{}\" was created", f.name.trim())
+                };
                 if let Some(src) = self.link_sources().get(self.link_src).cloned() {
                     let dst = self.local_profiles[self.link_dst].clone();
                     if !self.links.iter().any(|(a, b)| *a == src && *b == dst) {
@@ -907,7 +921,7 @@ impl App {
                     text.push_str(&format!(" and {} is now linked to it", src));
                 }
                 text.push('.');
-                if f.password.is_empty() {
+                if f.password.is_empty() && !existed {
                     text.push_str(" It has no password yet: the customer can sign in and set one.");
                 }
                 self.new_user = NewUserForm::default();

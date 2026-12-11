@@ -375,9 +375,9 @@ pub fn valid_user_name(name: &str) -> Result<(), String> {
 }
 
 /// Create a local Windows account (optionally an administrator) and its profile folder, so files
-/// can be restored into it before anyone signs in. Returns the profile folder's name.
-/// Needs administrator rights.
-pub fn create_local_user(name: &str, password: &str, admin: bool) -> Result<String, String> {
+/// can be restored into it before anyone signs in. Returns the profile folder's name and whether
+/// the account was already there. Needs administrator rights.
+pub fn create_local_user(name: &str, password: &str, admin: bool) -> Result<(String, bool), String> {
     let name = name.trim();
     valid_user_name(name)?;
     // The name and password go through environment variables, not the command line.
@@ -385,8 +385,12 @@ pub fn create_local_user(name: &str, password: &str, admin: bool) -> Result<Stri
 $ErrorActionPreference = 'Stop'
 try {
     $n = $env:SH_NEW_USER
-    if (Get-LocalUser -Name $n -ErrorAction SilentlyContinue) { throw "An account named '$n' already exists on this PC." }
-    if ($env:SH_NEW_PW) {
+    # An account that's already there (say, made by an earlier try) is used as it is: its
+    # password isn't changed, and only its user folder is prepared.
+    $u = Get-LocalUser -Name $n -ErrorAction SilentlyContinue
+    if ($u) {
+        'EXISTED'
+    } elseif ($env:SH_NEW_PW) {
         $p = ConvertTo-SecureString $env:SH_NEW_PW -AsPlainText -Force
         $u = New-LocalUser -Name $n -Password $p -PasswordNeverExpires
     } else {
@@ -417,7 +421,8 @@ try {
     let Some(sid) = text.lines().find_map(|l| l.trim().strip_prefix("SID:")).map(|s| s.trim().to_string()) else {
         return Err(format!("Windows didn't create the account ({})", output_tail(&out)));
     };
-    create_profile(&sid, name)
+    let existed = text.lines().any(|l| l.trim() == "EXISTED");
+    create_profile(&sid, name).map(|folder| (folder, existed))
 }
 
 /// Make Windows create the account's profile folder now (as it would at the first sign-in).
@@ -425,12 +430,14 @@ try {
 fn create_profile(sid: &str, name: &str) -> Result<String, String> {
     let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
     let (w_sid, w_name) = (wide(sid), wide(name));
-    let mut buf = vec![0u16; 520];
+    // CreateProfile accepts a path buffer of at most MAX_PATH (260) characters; a bigger one
+    // makes it fail with 0x800706F7 ("the stub received bad data").
+    let mut buf = vec![0u16; 260];
     let hr = unsafe { windows_sys::Win32::UI::Shell::CreateProfile(w_sid.as_ptr(), w_name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
     // 0x800700B7: the profile already exists.
     if hr != 0 && hr as u32 != 0x8007_00B7 {
         return Err(format!(
-            "The account \"{name}\" was created, but Windows couldn't prepare its user folder (error 0x{:08X}). Sign in to it once, then restore again.",
+            "The account \"{name}\" is on this PC, but Windows couldn't prepare its user folder (error 0x{:08X}). Sign in to it once, then come back and pick it.",
             hr as u32
         ));
     }
