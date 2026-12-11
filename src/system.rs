@@ -236,8 +236,10 @@ pub fn apply_restored(g: crate::items::Gen, dir: &Path) -> Result<String, String
                 return Ok("Wi-Fi networks: none in the backup".into());
             }
             let mut added = 0;
+            // Adding a network for every account needs administrator rights; otherwise add it for this user.
+            let scope = if is_admin() { "user=all" } else { "user=current" };
             for f in &files {
-                let ok = hidden(Command::new("netsh").args(["wlan", "add", "profile"]).arg(format!("filename={}", f.display())).arg("user=all"))
+                let ok = hidden(Command::new("netsh").args(["wlan", "add", "profile"]).arg(format!("filename={}", f.display())).arg(scope))
                     .output()
                     .map(|o| o.status.success())
                     .unwrap_or(false);
@@ -323,7 +325,7 @@ pub fn play_sound() {
 
 /// Shut the computer down after 60 seconds (`shutdown /a` cancels it).
 pub fn shutdown() {
-    let _ = hidden(Command::new("shutdown").args(["/s", "/t", "60", "/c", "Backup finished. Shutting down in 60 seconds."])).spawn();
+    let _ = hidden(Command::new("shutdown").args(["/s", "/t", "60", "/c", "SafeHarbor finished. Shutting down in 60 seconds."])).spawn();
 }
 
 /// Opens a web page in the default browser.
@@ -349,9 +351,14 @@ pub fn open_path(path: &Path) {
     }
 }
 
+/// Where gathered items wait (in the temp folder) until they're copied into the backup.
+pub fn staging_root() -> PathBuf {
+    std::env::temp_dir().join("SafeHarbor-staging")
+}
+
 /// A fresh, empty staging folder for a gathered item, under the temp folder.
 fn staging(name: &str) -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join("SafeHarbor-staging").join(name);
+    let dir = staging_root().join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
@@ -427,7 +434,9 @@ pub fn gather(g: crate::items::Gen) -> Result<PathBuf, String> {
 }
 
 fn powershell(script: &str) -> Result<String, String> {
-    let out = hidden(Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script]))
+    // Ask for UTF-8 output so names with accents or other alphabets come through intact.
+    let script = format!("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; {script}");
+    let out = hidden(Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script]))
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() && out.stdout.is_empty() {

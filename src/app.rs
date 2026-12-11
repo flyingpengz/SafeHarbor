@@ -222,6 +222,16 @@ impl App {
         root
     }
 
+    /// Restores bring back the backup's own extra files and folders; there's nothing to add.
+    pub fn extra_hidden(&self) -> bool {
+        self.mode == Mode::Restore
+    }
+
+    /// The backup being restored has extra files or folders in it.
+    pub fn backup_has_extras(&self) -> bool {
+        self.index.as_ref().map(|(_, i)| i.entries.iter().any(|e| e.item == "AdditionalFolders" || e.item == "AdditionalFiles")).unwrap_or(false)
+    }
+
     pub fn public_hidden(&self) -> bool {
         self.mode == Mode::Transfer && self.source_drive.eq_ignore_ascii_case(&self.system_drive)
     }
@@ -287,7 +297,7 @@ impl App {
 
     /// Generated items (keys, Wi-Fi, icon layout...) read the running Windows as the signed-in
     /// person, so they only make sense for that user, backing up this same Windows install.
-    fn can_gather(&self, user: &str) -> bool {
+    pub fn can_gather(&self, user: &str) -> bool {
         user.eq_ignore_ascii_case(&system::current_user()) && self.source_drive.eq_ignore_ascii_case(&self.system_drive)
     }
 
@@ -384,7 +394,11 @@ impl App {
     pub fn go_launch(&mut self) {
         let any_user = CATALOG.iter().any(|i| i.scope == Scope::User && self.is_checked(i.id));
         let any_public = CATALOG.iter().any(|i| i.scope == Scope::Public && self.is_checked(i.id));
-        let any_extra = !self.extra_folders.is_empty() || !self.extra_files.is_empty() || !self.wildcards.trim().is_empty();
+        let any_extra = match self.mode {
+            Mode::Backup => !self.extra_folders.is_empty() || !self.extra_files.is_empty() || !self.wildcards.trim().is_empty(),
+            Mode::Restore => self.backup_has_extras(),
+            Mode::Transfer => !self.extra_folders.is_empty() || !self.extra_files.is_empty(),
+        };
         if !any_user && !any_public && !any_extra {
             self.modal = Some(Modal::Message(if self.mode == Mode::Restore { "Please choose something to restore!".into() } else { "Please choose something to back up!".into() }));
             return;
@@ -401,7 +415,7 @@ impl App {
                     Some(Screen::Items(Tab::Public))
                 }
             }
-            Tab::Public => Some(Screen::Items(Tab::Extra)),
+            Tab::Public => Some(Screen::Items(if self.extra_hidden() { Tab::Optional } else { Tab::Extra })),
             Tab::Extra => Some(Screen::Items(Tab::Optional)),
             Tab::Optional => None,
         }
@@ -479,6 +493,22 @@ impl App {
         items::split_patterns(&text)
     }
 
+    /// The item's folders that aren't already inside another selected whole folder (for example
+    /// Screenshots inside Pictures, or My Games inside Documents), so nothing is copied twice.
+    fn sources_not_covered(&self, user: &str, item: &ItemDef, selected: &[&'static ItemDef]) -> Vec<String> {
+        let sources = self.sources_for(user, item);
+        if !matches!(item.kind, Kind::Folder | Kind::Patterns(_)) {
+            return sources;
+        }
+        let parents: Vec<String> = selected
+            .iter()
+            .filter(|o| o.id != item.id && is_whole_folder(o))
+            .flat_map(|o| self.sources_for(user, o))
+            .map(|p| format!("{}\\", p.trim_end_matches('\\').to_lowercase()))
+            .collect();
+        sources.into_iter().filter(|s| !parents.iter().any(|p| s.to_lowercase().starts_with(p.as_str()))).collect()
+    }
+
     pub fn build_spec(&self) -> JobSpec {
         let mut tasks = Vec::new();
         // Wallpaper picture to apply at the end (only for the person signed in to this PC).
@@ -507,7 +537,7 @@ impl App {
                             entries.push(IndexEntry { user: Some(user.clone()), item: item.id.to_string(), template: format!("{{P}}{}", item.id), stored: stored.to_string_lossy().to_string(), is_file: false });
                             continue;
                         }
-                        let sources = self.sources_for(user, item);
+                        let sources = self.sources_not_covered(user, item, &user_items);
                         let multi = sources.len() > 1;
                         for (i, src) in sources.iter().enumerate() {
                             let mut stored = PathBuf::from(user).join(item.id);
@@ -546,7 +576,7 @@ impl App {
                         entries.push(IndexEntry { user: None, item: item.id.to_string(), template: format!("{{D}}Users\\Public\\Desktop\\{}", name), stored: stored.to_string_lossy().to_string(), is_file: true });
                         continue;
                     }
-                    let sources = self.sources_for("", item);
+                    let sources = self.sources_not_covered("", item, &public_items);
                     let multi = sources.len() > 1;
                     for (i, src) in sources.iter().enumerate() {
                         let mut stored = PathBuf::from("Public").join(item.id);
@@ -601,6 +631,22 @@ impl App {
                         }
                         let def = items::find(&entry.item);
                         let label_item = def.map(|d| d.label).unwrap_or(entry.item.as_str());
+                        // Older backups may hold a folder twice (Screenshots and the whole Pictures):
+                        // restore it once, with its parent.
+                        if def.map(|d| matches!(d.kind, Kind::Folder | Kind::Patterns(_))).unwrap_or(false) {
+                            let tpl = format!("{}\\", entry.template.trim_end_matches('\\').to_lowercase());
+                            let covered = index.entries.iter().any(|o| {
+                                o.item != entry.item
+                                    && o.user == entry.user
+                                    && !o.is_file
+                                    && self.is_checked(&o.item)
+                                    && items::find(&o.item).map(is_whole_folder).unwrap_or(false)
+                                    && tpl.starts_with(&format!("{}\\", o.template.trim_end_matches('\\').to_lowercase()))
+                            });
+                            if covered {
+                                continue;
+                            }
+                        }
                         let leaf = Path::new(&entry.stored).file_name().map(|f| f.to_os_string()).unwrap_or_default();
                         if entry.item == "Wallpaper" && self.restore_to_original {
                             if let Some(u) = &entry.user {
@@ -666,7 +712,7 @@ impl App {
                     let dst_profile = system::profile_root(&self.system_drive, dst_user);
                     let src_profile = system::profile_root(&self.source_drive, src_user);
                     for item in &user_items {
-                        for src in self.sources_for(src_user, item) {
+                        for src in self.sources_not_covered(src_user, item, &user_items) {
                             let target = if item.kind == Kind::Wallpaper {
                                 let w = PathBuf::from(items::resolve("{P}Pictures\\Wallpaper", &dst_profile, &self.system_drive))
                                     .join(Path::new(&src).file_name().unwrap_or_default());
@@ -689,7 +735,7 @@ impl App {
                         if let Kind::Report(_) = item.kind {
                             continue;
                         }
-                        for src in self.sources_for("", item) {
+                        for src in self.sources_not_covered("", item, &public_items) {
                             let tpl = item.paths.iter().find(|t| items::resolve(t, "", &self.source_drive).eq_ignore_ascii_case(&src));
                             let Some(t) = tpl else { continue };
                             let target = PathBuf::from(items::resolve(t, "", &self.system_drive));
@@ -742,7 +788,7 @@ impl App {
 
     pub fn start_job(&mut self, ctx: &egui::Context) {
         if self.mode == Mode::Restore && !self.restore_to_original && self.restore_location.trim().is_empty() {
-            self.modal = Some(Modal::Message("Please choose a valid backup location!".into()));
+            self.modal = Some(Modal::Message("Please choose where to restore the files.".into()));
             return;
         }
         let spec = self.build_spec();
@@ -783,6 +829,12 @@ impl App {
         self.job = Some(engine::start(spec, move || c.request_repaint()));
         self.apply_to_all = false;
     }
+}
+
+/// A selected item that copies a whole folder, so anything inside it doesn't need its own copy.
+/// Cloud folders don't count: they're opt-in, and the personal folders keep their own place.
+fn is_whole_folder(item: &ItemDef) -> bool {
+    item.kind == Kind::Folder && !item.browser && item.category != Category::Cloud
 }
 
 fn make_source(item: &ItemDef, path: &str) -> Source {

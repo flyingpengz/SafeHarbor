@@ -251,6 +251,8 @@ pub struct Progress {
     pub copied_bytes: u64,
     pub failed_files: u64,
     pub failed_bytes: u64,
+    /// Bytes of files left alone because they already existed (Skip / Keep newest).
+    pub skipped_bytes: u64,
     pub done_bytes: u64,
     pub current: String,
     pub log: Vec<LogLine>,
@@ -273,6 +275,7 @@ impl Default for Progress {
             copied_bytes: 0,
             failed_files: 0,
             failed_bytes: 0,
+            skipped_bytes: 0,
             done_bytes: 0,
             current: String::new(),
             log: Vec::new(),
@@ -287,6 +290,11 @@ impl Default for Progress {
 }
 
 impl Progress {
+    /// Bytes of files that are finished one way or another (copied, skipped or failed).
+    fn finished_bytes(&self) -> u64 {
+        self.copied_bytes + self.skipped_bytes + self.failed_bytes
+    }
+
     pub fn fraction(&self) -> f32 {
         if self.total_bytes == 0 {
             if self.total_files == 0 {
@@ -421,8 +429,24 @@ fn walk(dir: &Path, rel: &Path, spec: &JobSpec, browser: bool, patterns: &Option
     }
 }
 
-fn run(spec: JobSpec, ctx: &mut Ctx) {
+fn run(mut spec: JobSpec, ctx: &mut Ctx) {
     let started = chrono::Local::now();
+    // Never copy the backup folder into itself (a backup kept inside a profile, or a drive search).
+    // Skipped when a source is inside the backup folder (say, backing up to D:\ with D:\Photos as an extra).
+    if let Some(root) = spec.backup_root.clone() {
+        let r = format!("{}\\", root.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase());
+        let source_inside = spec.tasks.iter().any(|t| match &t.source {
+            Source::Dir { path, .. } | Source::File(path) => {
+                let p = format!("{}\\", path.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase());
+                p.starts_with(&r)
+            }
+            _ => false,
+        });
+        if !source_inside {
+            spec.exclude_dirs.push(root);
+        }
+    }
+    let mut staging_dirs: Vec<PathBuf> = Vec::new();
     let starting = match spec.mode {
         Mode::Backup => "Starting backup",
         Mode::Restore => "Starting restoration",
@@ -476,7 +500,8 @@ fn run(spec: JobSpec, ctx: &mut Ctx) {
                         for (src, rel, size) in files {
                             jobs.push(FileJob { src, dst: task.target.join(&rel), size, label_idx: ti });
                         }
-                        dir_pairs.push((staging, task.target.clone()));
+                        dir_pairs.push((staging.clone(), task.target.clone()));
+                        staging_dirs.push(staging);
                     }
                     Err(e) => ctx.log(Level::Error, format!("{}: {}", task.label, e)),
                 }
@@ -607,6 +632,22 @@ fn run(spec: JobSpec, ctx: &mut Ctx) {
         }
     }
 
+    // Gathered passwords, keys and Wi-Fi files are only in the backup now: remove the temporary copies,
+    // unless some of them failed to copy (so "Retry failed" can still find them).
+    // This also clears what an earlier job kept for a retry.
+    {
+        let failed: Vec<PathBuf> = ctx.p.lock().unwrap().failed.iter().map(|f| f.1.clone()).collect();
+        let mut dirs = staging_dirs.clone();
+        if let Ok(rd) = fs::read_dir(system::staging_root()) {
+            dirs.extend(rd.flatten().map(|e| e.path()));
+        }
+        for dir in &dirs {
+            if !failed.iter().any(|f| f.starts_with(dir)) {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
+
     // 9. Index and log.
     let cancelled = ctx.cancelled();
     {
@@ -693,13 +734,20 @@ pub fn free_name(path: &Path) -> PathBuf {
 
 fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists) {
     let label = spec.tasks[job.label_idx].label.clone();
-    if job.dst.exists() {
+    // Copying a file onto itself would empty it (and "moving" it would delete it).
+    if job.dst.exists() && same_file(&job.src, &job.dst) {
+        ctx.log(Level::Warning, format!("{}: Source and target are the same file, skipping \"{}\"", label, job.src.display()));
+        skip(ctx, job, &label);
+        return;
+    }
+    let mut dst = job.dst.clone();
+    if dst.exists() {
         let mut choice = *policy;
         if choice == OnExists::Ask {
             let answer = ctx.ask(Prompt::Exists {
-                target: job.dst.display().to_string(),
+                target: dst.display().to_string(),
                 source_info: describe(&job.src),
-                target_info: describe(&job.dst),
+                target_info: describe(&dst),
             });
             match answer {
                 Answer::Exists { choice: c, apply_to_all } => {
@@ -721,37 +769,39 @@ fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists)
             }
             OnExists::KeepNewest => {
                 let s = fs::metadata(&job.src).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
-                let d = fs::metadata(&job.dst).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+                let d = fs::metadata(&dst).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
                 if s <= d {
                     skip(ctx, job, &label);
                     return;
                 }
-                ctx.log(Level::Info, format!("{}: Overwriting file \"{}\"", label, job.dst.display()));
+                ctx.log(Level::Info, format!("{}: Overwriting file \"{}\"", label, dst.display()));
             }
             OnExists::KeepBoth => {
-                let renamed = free_name(&job.dst);
-                match fs::rename(&job.dst, &renamed) {
-                    Ok(_) => ctx.log(Level::Info, format!("{}: \"{}\" Renamed as \"{}\"", label, job.dst.display(), renamed.display())),
+                let renamed = free_name(&dst);
+                match fs::rename(&dst, &renamed) {
+                    Ok(_) => ctx.log(Level::Info, format!("{}: \"{}\" Renamed as \"{}\"", label, dst.display(), renamed.display())),
                     Err(e) => {
-                        ctx.log(Level::Warning, format!("Could not remove existing file \"{}\" ({})", job.dst.display(), e));
+                        // The existing file can't be renamed (in use?): keep it and save the new one beside it instead.
+                        ctx.log(Level::Warning, format!("{}: Could not rename \"{}\" ({}), saving the new copy as \"{}\"", label, dst.display(), e, renamed.display()));
+                        dst = renamed;
                     }
                 }
             }
             OnExists::Overwrite | OnExists::Ask => {
-                ctx.log(Level::Info, format!("{}: Overwriting file \"{}\"", label, job.dst.display()));
+                ctx.log(Level::Info, format!("{}: Overwriting file \"{}\"", label, dst.display()));
             }
         }
         // Read-only targets can't be overwritten: clear the flag first.
-        if let Ok(m) = fs::metadata(&job.dst) {
+        if let Ok(m) = fs::metadata(&dst) {
             let mut perm = m.permissions();
             if perm.readonly() {
                 #[allow(clippy::permissions_set_readonly_false)]
                 perm.set_readonly(false);
-                let _ = fs::set_permissions(&job.dst, perm);
+                let _ = fs::set_permissions(&dst, perm);
             }
         }
     }
-    if let Some(parent) = job.dst.parent() {
+    if let Some(parent) = dst.parent() {
         if let Err(e) = fs::create_dir_all(parent) {
             ctx.log(Level::Error, format!("{}: Unable to create \"{}\" ({})", label, parent.display(), e));
         }
@@ -759,15 +809,15 @@ fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists)
 
     let moving = spec.remove_source && spec.mode != Mode::Backup;
     // Same drive and moving: a rename is enough.
-    if moving && same_drive(&job.src, &job.dst) {
-        let _ = fs::remove_file(&job.dst);
-        if fs::rename(&job.src, &job.dst).is_ok() {
+    if moving && same_drive(&job.src, &dst) {
+        let _ = fs::remove_file(&dst);
+        if fs::rename(&job.src, &dst).is_ok() {
             done(ctx, job.size);
             return;
         }
     }
 
-    let mut ok = try_copy(ctx, &job.src, &job.dst, job.size);
+    let mut ok = try_copy(ctx, &job.src, &dst, job.size);
     let mut attempt = 0;
     while !ok && attempt < RETRIES && !ctx.cancelled() {
         attempt += 1;
@@ -775,16 +825,16 @@ fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists)
             break;
         }
         ctx.log(Level::Warning, format!("Copy error on file \"{}\". Trying again ...", job.src.display()));
-        ok = try_copy(ctx, &job.src, &job.dst, job.size);
+        ok = try_copy(ctx, &job.src, &dst, job.size);
     }
     if ctx.cancelled() && !ok {
-        let _ = fs::remove_file(&job.dst);
+        let _ = fs::remove_file(&dst);
         return;
     }
     // Verify: the copy must be the same size as the original, or it gets one more try.
-    if ok && !sizes_match(&job.src, &job.dst, job.size) {
+    if ok && !sizes_match(&job.src, &dst, job.size) {
         ctx.log(Level::Warning, format!("The copy of \"{}\" doesn't match the original. Copying it again ...", job.src.display()));
-        ok = try_copy(ctx, &job.src, &job.dst, job.size) && sizes_match(&job.src, &job.dst, job.size);
+        ok = try_copy(ctx, &job.src, &dst, job.size) && sizes_match(&job.src, &dst, job.size);
         if !ok {
             ctx.log(Level::Error, format!("The copy of \"{}\" still doesn't match the original", job.src.display()));
         }
@@ -810,11 +860,11 @@ fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists)
         let mut p = ctx.p.lock().unwrap();
         p.failed_files += 1;
         p.failed_bytes += job.size;
-        p.done_bytes += job.size;
-        p.failed.push((label.clone(), job.src.clone(), job.dst.clone()));
+        p.done_bytes = p.finished_bytes();
+        p.failed.push((label.clone(), job.src.clone(), dst.clone()));
     }
     // Is the target still there?
-    if let Some(root) = drive_root(&job.dst) {
+    if let Some(root) = drive_root(&dst) {
         if !root.exists() {
             let msg = if root.to_string_lossy().starts_with("\\\\") {
                 "Unable to reach the network folder. It may be disconnected."
@@ -833,7 +883,8 @@ fn skip(ctx: &mut Ctx, job: &FileJob, label: &str) {
     ctx.log(Level::Info, format!("{}: Skipping file \"{}\"", label, job.dst.display()));
     let mut p = ctx.p.lock().unwrap();
     p.copied_files += 1;
-    p.done_bytes += job.size;
+    p.skipped_bytes += job.size;
+    p.done_bytes = p.finished_bytes();
 }
 
 /// A job that copies only the files that failed last time (overwriting any partial copies).
@@ -864,7 +915,7 @@ fn done(ctx: &mut Ctx, size: u64) {
     let mut p = ctx.p.lock().unwrap();
     p.copied_files += 1;
     p.copied_bytes += size;
-    p.done_bytes = p.done_bytes.max(p.copied_bytes + p.failed_bytes);
+    p.done_bytes = p.finished_bytes();
 }
 
 fn drive_root(path: &Path) -> Option<PathBuf> {
@@ -878,6 +929,14 @@ fn drive_root(path: &Path) -> Option<PathBuf> {
     }
     let mut c = path.components();
     c.next().map(|p| PathBuf::from(format!("{}\\", p.as_os_str().to_string_lossy())))
+}
+
+/// The two paths name the same file (compared without letter case, as Windows does).
+fn same_file(a: &Path, b: &Path) -> bool {
+    if let (Ok(x), Ok(y)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return x == y;
+    }
+    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
 fn same_drive(a: &Path, b: &Path) -> bool {
@@ -910,7 +969,7 @@ fn try_copy(ctx: &mut Ctx, src: &Path, dst: &Path, size: u64) -> bool {
             written += n as u64;
             {
                 let mut p = ctx.p.lock().unwrap();
-                p.done_bytes = p.copied_bytes + p.failed_bytes + written;
+                p.done_bytes = p.finished_bytes() + written;
             }
             (ctx.repaint)();
         }
@@ -1036,6 +1095,103 @@ mod tests {
         assert!(dst.join("a (1).txt").exists());
         assert_eq!(fs::metadata(dst.join("sub").join("big.bin")).unwrap().len(), 5000);
         assert!(!dst.join("skip.tmp").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn run_to_end(spec: JobSpec) -> Progress {
+        let h = start(spec, || {});
+        loop {
+            let p = h.progress.lock().unwrap().clone();
+            if matches!(p.phase, Phase::Done | Phase::Cancelled) {
+                return p;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn spec_for(mode: Mode, src: &Path, dst: &Path) -> JobSpec {
+        JobSpec {
+            mode,
+            tasks: vec![Task { label: "t".into(), source: Source::Dir { path: src.to_path_buf(), patterns: None, browser: false }, target: dst.to_path_buf() }],
+            exclude_files: vec![],
+            exclude_dirs: vec![],
+            skip_browser_cache: false,
+            on_exists: OnExists::Overwrite,
+            purge: false,
+            keep_folder_dates: false,
+            check_size: false,
+            remove_source: false,
+            after: AfterJob::Nothing,
+            backup_root: None,
+            index: None,
+            set_wallpaper: None,
+            apply_after: vec![],
+        }
+    }
+
+    /// Copying a folder onto itself (or "moving" it there) must leave the files intact.
+    #[test]
+    fn same_source_and_target_is_left_alone() {
+        let base = std::env::temp_dir().join(format!("sh_same_{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("keep.bin"), vec![9u8; 5000]).unwrap();
+        let mut spec = spec_for(Mode::Transfer, &base, &base);
+        spec.remove_source = true;
+        let p = run_to_end(spec);
+        assert_eq!(fs::metadata(base.join("keep.bin")).unwrap().len(), 5000);
+        assert_eq!(p.failed_files, 0);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A backup kept inside the folder being backed up is not copied into itself.
+    #[test]
+    fn backup_folder_is_not_copied_into_itself() {
+        let base = std::env::temp_dir().join(format!("sh_nest_{}", std::process::id()));
+        let backup = base.join("Backups");
+        fs::create_dir_all(backup.join("old")).unwrap();
+        fs::write(backup.join("old").join("x.txt"), "old backup").unwrap();
+        fs::write(base.join("doc.txt"), "doc").unwrap();
+        let mut spec = spec_for(Mode::Backup, &base, &backup.join("new"));
+        spec.backup_root = Some(backup.clone());
+        let p = run_to_end(spec);
+        assert!(backup.join("new").join("doc.txt").exists());
+        assert!(!backup.join("new").join("Backups").exists());
+        assert_eq!(p.total_files, 1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A source inside the backup folder is still copied (backup to D:\ with an extra folder on D:).
+    #[test]
+    fn source_inside_backup_folder_still_copied() {
+        let base = std::env::temp_dir().join(format!("sh_inside_{}", std::process::id()));
+        let photos = base.join("Photos");
+        fs::create_dir_all(&photos).unwrap();
+        fs::write(photos.join("p.jpg"), "jpg").unwrap();
+        let mut spec = spec_for(Mode::Backup, &photos, &base.join("out"));
+        spec.backup_root = Some(base.clone());
+        let p = run_to_end(spec);
+        assert!(base.join("out").join("p.jpg").exists());
+        assert_eq!(p.total_files, 1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Skipped files count as finished, so the progress bar reaches the end and never goes back.
+    #[test]
+    fn skipped_files_complete_the_progress() {
+        let base = std::env::temp_dir().join(format!("sh_skip_{}", std::process::id()));
+        let (src, dst) = (base.join("s"), base.join("d"));
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("a.bin"), vec![1u8; 4000]).unwrap();
+        fs::write(dst.join("a.bin"), vec![2u8; 10]).unwrap();
+        fs::write(src.join("b.bin"), vec![3u8; 6000]).unwrap();
+        let mut spec = spec_for(Mode::Backup, &src, &dst);
+        spec.on_exists = OnExists::Skip;
+        let p = run_to_end(spec);
+        assert_eq!(p.done_bytes, p.total_bytes);
+        assert_eq!(p.skipped_bytes, 4000);
+        assert!((p.fraction() - 1.0).abs() < f32::EPSILON);
+        assert_eq!(fs::metadata(dst.join("a.bin")).unwrap().len(), 10);
         let _ = fs::remove_dir_all(&base);
     }
 }

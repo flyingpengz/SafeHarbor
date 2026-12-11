@@ -35,7 +35,7 @@ pub fn product_key_report() -> String {
 
 /// Classic Base-24 decode of a `DigitalProductId` blob (bytes 52..67 hold the key material),
 /// handling the Windows 8+ variant where part of the key is numeric.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn decode_product_key(digital: &[u8]) -> Option<String> {
     if digital.len() < 67 {
         return None;
@@ -59,11 +59,9 @@ fn decode_product_key(digital: &[u8]) -> Option<String> {
     }
 
     let chars: Vec<u8> = if is_win8 {
-        let first = decoded.remove(0);
-        let mut v = decoded;
-        v.insert(last, first);
+        // Windows 8+: drop the first character and put an "N" after the first `last` characters.
+        let mut v = decoded[1..].to_vec();
         v.insert(last, b'N');
-        v.truncate(25);
         v
     } else {
         decoded.truncate(25);
@@ -170,14 +168,35 @@ fn export_profile(login_db: &Path, key: &[u8; 32], csv_out: &Path) -> std::resul
             .map_err(|e| e.to_string())?;
         let mut w = String::from("url,username,password\n");
         let mut count = 0u64;
+        let mut unreadable = 0u64;
         for r in rows.flatten() {
             let (url, user, enc) = r;
-            let pw = decrypt_password(&enc, key).unwrap_or_default();
+            // Skip logins whose password can't be decrypted (newer browser encryption) rather than
+            // writing them with an empty password.
+            let pw = if enc.is_empty() {
+                // A login saved without a password.
+                String::new()
+            } else {
+                match decrypt_password(&enc, key) {
+                    Some(pw) => pw,
+                    None => {
+                        unreadable += 1;
+                        continue;
+                    }
+                }
+            };
             w.push_str(&format!("{},{},{}\n", csv_field(&url), csv_field(&user), csv_field(&pw)));
             count += 1;
         }
         if count > 0 {
             std::fs::write(csv_out, w).map_err(|e| e.to_string())?;
+        }
+        if unreadable > 0 {
+            let note = csv_out.with_extension("NOT-EXPORTED.txt");
+            let _ = std::fs::write(
+                &note,
+                format!("{unreadable} saved password(s) in this browser profile use the browser's newer encryption and could not be exported.\r\nUse the browser's own Export passwords option for those.\r\n"),
+            );
         }
         Ok(count)
     })();
@@ -264,5 +283,29 @@ fn reg_sz(subkey: &str, value: &str) -> Option<String> {
             return None;
         }
         Some(String::from_utf16_lossy(&buf).trim_end_matches('\0').to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_product_key;
+
+    /// A blob whose key bytes are all zero decodes to all "B" (the first base-24 symbol).
+    #[test]
+    fn product_key_shape() {
+        let blob = vec![0u8; 80];
+        let key = decode_product_key(&blob).unwrap();
+        assert_eq!(key, "BBBBB-BBBBB-BBBBB-BBBBB-BBBBB");
+    }
+
+    /// Windows 8+ keys: one "N" is inserted and the length stays 25 characters.
+    #[test]
+    fn product_key_win8_has_one_n() {
+        let mut blob = vec![0u8; 80];
+        blob[66] = 0x08; // sets the Windows 8 flag (bit 3)
+        let key = decode_product_key(&blob).unwrap();
+        assert_eq!(key.len(), 29);
+        assert_eq!(key.matches('N').count(), 1);
+        assert!(key.starts_with('N'));
     }
 }

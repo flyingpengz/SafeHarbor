@@ -36,6 +36,11 @@ impl App {
             Screen::Launch => self.draw_launch(ui, Rect::from_min_max(pos2(full.left(), full.top() + TOP_H), full.max)),
             Screen::Job => self.draw_job(ui, Rect::from_min_max(pos2(full.left(), full.top() + TOP_H), full.max)),
         }
+        // Closing the window mid-copy would cut a file off half-way: ask to cancel first.
+        if ctx.input(|i| i.viewport().close_requested()) && self.job_running() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.modal = Some(Modal::Message("A copy is still running. Click Cancel (or press Esc), wait for it to stop, then close SafeHarbor.".into()));
+        }
         self.draw_modals(&ctx);
         if let Some(job) = &self.job {
             let p = job.progress.lock().unwrap();
@@ -75,7 +80,7 @@ impl App {
             match which {
                 0 => {
                     if let Some(tex) = theme::github_texture(ui.ctx()) {
-                        let [w, h] = tex.size();
+                        let [w, h] = tex.resolution();
                         let fit = Rect::from_center_size(r.center(), vec2(20.0, 20.0 * h as f32 / w.max(1) as f32));
                         painter.image(tex.id(), fit, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                     }
@@ -122,7 +127,7 @@ impl App {
         let bar = Rect::from_min_size(pos2(full.left(), full.top() + TOP_H), vec2(full.width(), TAB_H));
         let mut x = bar.left() + 4.0;
         for tab in Tab::ALL {
-            if tab == Tab::Public && self.public_hidden() {
+            if (tab == Tab::Public && self.public_hidden()) || (tab == Tab::Extra && self.extra_hidden()) {
                 continue;
             }
             let galley = ui.painter().layout_no_wrap(tab.label().to_string(), font(17.0), Color32::WHITE);

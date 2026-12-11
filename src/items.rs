@@ -116,6 +116,17 @@ const fn user(
     ItemDef { id, label, category, scope: Scope::User, kind: Kind::Folder, paths, default_on, browser: false, icon }
 }
 
+/// A single file in the profile (for example `.gitconfig`).
+const fn user_file(
+    id: &'static str,
+    label: &'static str,
+    category: Category,
+    paths: &'static [&'static str],
+    icon: (&'static str, [u8; 3]),
+) -> ItemDef {
+    ItemDef { id, label, category, scope: Scope::User, kind: Kind::File, paths, default_on: false, browser: false, icon }
+}
+
 const fn browser(id: &'static str, label: &'static str, paths: &'static [&'static str], icon: (&'static str, [u8; 3])) -> ItemDef {
     ItemDef {
         id,
@@ -316,8 +327,8 @@ pub static CATALOG: &[ItemDef] = &[
     user("WindowsTerminal", "Windows Terminal settings", Misc, &["{P}AppData\\Local\\Packages\\Microsoft.WindowsTerminal_8wekyb3d8bbwe\\LocalState"], false, ("WT", GRY)),
     user("PowerShell7", "PowerShell 7 profile", Misc, &["{P}Documents\\PowerShell"], false, ("Ps", BLUE)),
     user("WindowsPowerShell", "Windows PowerShell profile", Misc, &["{P}Documents\\WindowsPowerShell"], false, ("Ps", BLUE)),
-    user("GitConfig", "Git configuration (.gitconfig)", Misc, &["{P}.gitconfig"], false, ("Gt", ORA)),
-    user("NpmRc", "npm configuration (.npmrc)", Misc, &["{P}.npmrc"], false, ("np", RED)),
+    user_file("GitConfig", "Git configuration (.gitconfig)", Misc, &["{P}.gitconfig"], ("Gt", ORA)),
+    user_file("NpmRc", "npm configuration (.npmrc)", Misc, &["{P}.npmrc"], ("np", RED)),
     user("JetBrains", "JetBrains IDE settings", Misc, &["{P}AppData\\Roaming\\JetBrains"], false, ("JB", GRY)),
     // Chat & calls
     user("Discord", "Discord", Misc, &["{P}AppData\\Roaming\\discord"], false, ("Dc", PUR)),

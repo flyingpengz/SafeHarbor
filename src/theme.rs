@@ -77,7 +77,7 @@ pub fn logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
 
 /// GitHub's official mark (white), for the "SafeHarbor on GitHub" button.
 pub fn github_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    let id = egui::Id::new("github_mark_texture");
+    let id = egui::Id::unique("github_mark_texture");
     if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
         return Some(t);
     }

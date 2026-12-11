@@ -87,7 +87,12 @@ impl App {
             painter.text(pos2(combo.right() + 10.0, area.top() + 16.0), Align2::LEFT_CENTER, format!("=>  {}", targets.join(", ")), font(17.0), Color32::WHITE);
         }
         let scroll = Rect::from_min_max(pos2(area.left(), area.top() + 35.0), pos2(area.right(), area.bottom() - 43.0));
-        let sections: Vec<(Category, Vec<&'static ItemDef>)> = Category::USER_ORDER.iter().map(|c| (*c, CATALOG.iter().filter(|i| i.category == *c).collect())).collect();
+        let visible = self.visible_items(Scope::User);
+        let sections: Vec<(Category, Vec<&'static ItemDef>)> = Category::USER_ORDER
+            .iter()
+            .map(|c| (*c, visible.iter().copied().filter(|i| i.category == *c).collect::<Vec<_>>()))
+            .filter(|(_, list)| !list.is_empty())
+            .collect();
         self.draw_cards(ui, scroll, &user, &sections, "user_scroll");
         self.select_all_row(ui, area, Scope::User);
         let next = self.next_tab(Tab::User);
@@ -382,7 +387,8 @@ impl App {
                 }
             }
         }
-        self.nav_buttons(ui, area, Screen::Items(Tab::Extra), None);
+        let prev = if self.extra_hidden() { Screen::Items(Tab::Public) } else { Screen::Items(Tab::Extra) };
+        self.nav_buttons(ui, area, prev, None);
     }
 
     fn summary_rows(&self) -> Vec<Row> {
@@ -413,8 +419,11 @@ impl App {
                 rows.push((None, format!("{}  \u{2192}  {}", u, t.join(", ")), true));
             }
             for item in CATALOG.iter().filter(|i| i.scope == Scope::User && self.is_checked(i.id)) {
-                let has = self.paths.get(&(u.clone(), item.id)).map(|s| !s.trim().is_empty()).unwrap_or(false)
-                    || matches!(item.kind, Kind::Generated(_));
+                let has = match (item.kind, self.mode) {
+                    (Kind::Generated(_), Mode::Backup) => self.can_gather(u),
+                    (Kind::Generated(_), Mode::Transfer) => false,
+                    _ => self.paths.get(&(u.clone(), item.id)).map(|s| !s.trim().is_empty()).unwrap_or(false),
+                };
                 if has {
                     rows.push((Some((item.icon.0, theme::category_rgb(item.category))), format!("{} \u{2014} {}", u, item.label), false));
                 }
@@ -427,7 +436,10 @@ impl App {
                 rows.push((Some((item.icon.0, theme::category_rgb(item.category))), item.label.to_string(), false));
             }
         }
-        if !self.extra_folders.is_empty() || !self.extra_files.is_empty() || (!self.wildcards.trim().is_empty() && self.mode == Mode::Backup) {
+        if self.mode == Mode::Restore && self.backup_has_extras() {
+            rows.push((None, "Extra files and folders from the backup".into(), true));
+        }
+        if self.mode != Mode::Restore && (!self.extra_folders.is_empty() || !self.extra_files.is_empty() || (!self.wildcards.trim().is_empty() && self.mode == Mode::Backup)) {
             rows.push((None, "Extra files and folders".into(), true));
             for f in &self.extra_folders {
                 rows.push((Some(("+F", [0x3B, 0x82, 0xC4])), f.clone(), false));
