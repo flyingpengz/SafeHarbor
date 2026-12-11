@@ -306,10 +306,8 @@ impl App {
         let users = self.source_users();
         for item in CATALOG.iter() {
             let found = if item.scope == Scope::User { users.iter().any(|u| self.item_found(u, item)) } else { self.item_found("", item) };
-            // Everything that's found is ticked, except passwords & keys (sensitive, opt-in) and
-            // whole cloud folders (already in the cloud, and copying them can download gigabytes).
-            let opt_in = matches!(item.category, Category::Security | Category::Cloud);
-            self.checked.insert(item.id, found && !opt_in);
+            // Everything that's found is ticked, except the opt-in items (see is_opt_in).
+            self.checked.insert(item.id, found && !is_opt_in(item));
         }
         self.viewing = 0;
         self.checks_ready = true;
@@ -829,6 +827,14 @@ impl App {
         self.job = Some(engine::start(spec, move || c.request_repaint()));
         self.apply_to_all = false;
     }
+}
+
+/// Items that are never ticked automatically (nor by "Select all"), only by hand:
+/// passwords & keys (sensitive), whole cloud folders (already in the cloud, and copying them can
+/// download gigabytes), the Windows Fonts folder (on every PC, mostly Windows' own fonts) and
+/// Steam games (often hundreds of GB).
+pub fn is_opt_in(item: &ItemDef) -> bool {
+    matches!(item.category, Category::Security | Category::Cloud) || matches!(item.id, "Fonts" | "Steam")
 }
 
 /// A selected item that copies a whole folder, so anything inside it doesn't need its own copy.
