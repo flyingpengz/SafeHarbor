@@ -1329,7 +1329,12 @@ fn note_error(ctx: &mut Ctx, e: &std::io::Error) {
 fn try_copy_direct(ctx: &mut Ctx, src: &Path, dst: &Path, size: u64) -> bool {
     let part = part_path(ctx, dst);
     let copied = if size <= PROGRESS_COPY_THRESHOLD {
-        fs::copy(src, &part).map(|_| true)
+        fs::copy(src, &part).map(|_| {
+            if let Ok(meta) = fs::metadata(src) {
+                keep_hidden(&part, &meta);
+            }
+            true
+        })
     } else {
         let (p, cancel) = (ctx.p.clone(), ctx.cancel.clone());
         copy_stream(src, &part, &cancel, |written| {
@@ -1432,6 +1437,23 @@ fn create_like(dst: &Path, original: &fs::Metadata) -> std::io::Result<fs::File>
     options.open(dst)
 }
 
+/// Make sure a finished copy is hidden / system when its original is (Windows).
+fn keep_hidden(dst: &Path, original: &fs::Metadata) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+        use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
+        let wanted = original.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+        let now = fs::metadata(dst).map(|m| m.file_attributes()).unwrap_or(wanted);
+        if now & wanted != wanted {
+            let path: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            unsafe { SetFileAttributesW(path.as_ptr(), now | wanted) };
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (dst, original);
+}
+
 /// Copy `src` to `dst` in chunks, reporting the bytes written so far. Ok(false) when aborted.
 fn copy_stream(src: &Path, dst: &Path, abort: &AtomicBool, progress: impl Fn(u64)) -> std::io::Result<bool> {
     let mut input = fs::File::open(src)?;
@@ -1456,6 +1478,7 @@ fn copy_stream(src: &Path, dst: &Path, abort: &AtomicBool, progress: impl Fn(u64
     if let Ok(m) = meta.modified() {
         let _ = filetime::set_file_mtime(dst, filetime::FileTime::from_system_time(m));
     }
+    keep_hidden(dst, &meta);
     if meta.permissions().readonly() {
         let mut perm = fs::metadata(dst)?.permissions();
         perm.set_readonly(true);
@@ -2066,9 +2089,8 @@ mod tests {
             assert_eq!(run_to_end(spec_for(Mode::Backup, &src, &dst)).failed_files, 0);
         }
         for name in ["small.ini", "large.ini"] {
-            // (Compared with the original: Wine doesn't keep these attributes.)
             let attributes = |dir: &Path| fs::metadata(dir.join(name)).unwrap().file_attributes() & 0x6;
-            assert_eq!(attributes(&dst), attributes(&src));
+            assert_eq!(attributes(&dst), attributes(&src), "{name}");
         }
         let _ = fs::remove_dir_all(&base);
     }
