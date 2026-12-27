@@ -5,29 +5,39 @@ on:
 jobs:
   diagnose:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
-        save: [yes, no]
-        copy: [1, 2, 3]
+        how: [envonly, getonly, ss_d, ss_g, ss_u, ss_dgu, ss_dgu_noconfig, script]
     steps:
       - uses: actions/checkout@v4
       - shell: powershell
+        env:
+          HOW: ${{ matrix.how }}
         run: |
           $ErrorActionPreference = 'Continue'
-          function SpoolPid { (Get-CimInstance Win32_Service -Filter "Name='Spooler'").ProcessId }
-          foreach ($i in 1..10) {
-            powershell -NoProfile -Command "Add-PrinterDriver -Name 'Generic / Text Only'; Add-PrinterPort -Name SH_Test -PrinterHostAddress 192.0.2.10 -PortNumber 9101; Add-Printer -Name 'SH test' -DriverName 'Generic / Text Only' -PortName SH_Test -Comment hello; Set-PrintConfiguration -PrinterName 'SH test' -PaperSize A5"
-            powershell -NoProfile -Command "(Get-PrintConfiguration -PrinterName 'SH test').PaperSize"
-            $a = SpoolPid
-            if ('${{ matrix.save }}' -eq 'yes') {
-              $env:SH_DIR = "$env:TEMP\sh$i"; mkdir $env:SH_DIR | Out-Null
-              powershell -NoProfile -ExecutionPolicy Bypass -File src\printers_backup.ps1
-            }
-            $b = SpoolPid
-            powershell -NoProfile -Command "Remove-Printer -Name 'SH test'; Start-Sleep 2; foreach (`$t in 1..8) { `$e=`$null; `$seen=[bool](Get-PrinterPort -Name SH_Test -ErrorAction SilentlyContinue); Remove-PrinterPort -Name SH_Test -ErrorAction SilentlyContinue -ErrorVariable e; 'round $i try ' + `$t + ' seen=' + `$seen + ' error=[' + (`$e | Select-Object -First 1) + ']'; if (-not `$e) { break }; Start-Sleep 2 }; Remove-PrinterDriver -Name 'Generic / Text Only'"
-            "round $i spooler $a / $b / $(SpoolPid) $((Get-Service Spooler).Status)"
+          "image $env:ImageOS $env:ImageVersion"
+          $dir = "$env:TEMP\sh"; mkdir $dir | Out-Null
+          $config = if ($env:HOW -like '*noconfig') { '' } else { "; Set-PrintConfiguration -PrinterName 'SH test' -PaperSize A5" }
+          powershell -NoProfile -Command "Add-PrinterDriver -Name 'Generic / Text Only'; Add-PrinterPort -Name SH_Test -PrinterHostAddress 192.0.2.10 -PortNumber 9101; Add-Printer -Name 'SH test' -DriverName 'Generic / Text Only' -PortName SH_Test -Comment hello$config"
+          $before = (Get-Process).Id
+          switch -Wildcard ($env:HOW) {
+            'envonly' { $env:SH_DIR = $dir }
+            'getonly' { powershell -NoProfile -Command "Get-Printer | Out-Null; Get-PrinterDriver -Name 'Generic / Text Only' | Out-Null; Get-PrinterPort -Name SH_Test | Out-Null" }
+            'ss_*' { $f = (($env:HOW -split '_')[1].ToCharArray()) -join ' '; "flags $f"; $r = Start-Process rundll32.exe -ArgumentList "printui.dll,PrintUIEntry /Ss /q /n `"SH test`" /a `"$dir\0.dat`" $f" -PassThru; $r.WaitForExit(60000) }
+            'script' { $env:SH_DIR = $dir; powershell -NoProfile -ExecutionPolicy Bypass -File src\printers_backup.ps1 }
           }
-          Get-WinEvent -FilterHashtable @{LogName='System','Application'; StartTime=(Get-Date).AddMinutes(-15)} -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'spool' } | Format-List TimeCreated,Id,Message
+          "new processes: $((Get-Process | Where-Object { $_.Id -notin $before }).Name -join ', ')"
+          function Try-Remove($label) {
+            powershell -NoProfile -Command "`$e=`$null; Remove-PrinterPort -Name SH_Test -ErrorAction SilentlyContinue -ErrorVariable e; 'RESULT $label $env:HOW port error=[' + (`$e | Select-Object -First 1) + ']'"
+          }
+          powershell -NoProfile -Command "Remove-Printer -Name 'SH test'; Start-Sleep 2"
+          Try-Remove first
+          "spooler processes: $((Get-Process | Where-Object { $_.Name -match 'spool|splwow|PrintIso|rundll' }).Name -join ', ')"
+          "printers left: $((Get-Printer).Name -join ', ')"
+          Try-Remove again
+          Restart-Service Spooler -Force; Start-Sleep 3
+          Try-Remove after-restart
+          Get-WinEvent -LogName 'Microsoft-Windows-PrintService/Admin' -MaxEvents 10 -ErrorAction SilentlyContinue | Format-List TimeCreated,Id,Message
           exit 0
