@@ -3158,7 +3158,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "safeharbor"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3168,6 +3168,7 @@ dependencies = [
  "des",
  "eframe",
  "egui",
+ "egui-winit",
  "filetime",
  "hmac",
  "image",

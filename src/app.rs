@@ -68,6 +68,8 @@ pub struct App {
     pub screen: Screen,
     pub mode: Mode,
     pub is_admin: bool,
+    /// The Windows that files are restored and transferred to: the one that's running, or on a
+    /// rescue disk (Windows PE) the installed one, which can be changed there.
     pub system_drive: String,
     pub drives: Vec<String>,
     pub source_drive: String,
@@ -134,6 +136,19 @@ pub struct App {
     pub prefs: PrefsForm,
 }
 
+/// The drive restores and transfers go to: the running Windows, or on a rescue disk the first
+/// drive with an installed Windows (its own X: drive is only memory).
+fn target_drive(drives: &[String]) -> String {
+    if system::is_winpe() {
+        let main = |d: &&String| !d.to_lowercase().ends_with("windows.old\\");
+        let installed = drives.iter().filter(main).find(|d| system::has_windows(d) && !system::list_profiles(d).is_empty());
+        if let Some(d) = installed.or_else(|| drives.iter().filter(main).find(|d| system::has_windows(d))) {
+            return d.clone();
+        }
+    }
+    system::system_drive()
+}
+
 #[derive(Clone)]
 pub struct ScheduleForm {
     pub name: String,
@@ -181,13 +196,13 @@ pub struct NewUserForm {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>) -> Self {
-        crate::ui::install_fonts(&cc.egui_ctx);
-        crate::ui::style(&cc.egui_ctx);
+    pub fn new(ctx: &egui::Context, screenshot: Option<PathBuf>) -> Self {
+        crate::ui::install_fonts(ctx);
+        crate::ui::style(ctx);
         let app = Self::base(screenshot);
         // Look for a newer release on GitHub at start (not when only taking a screenshot).
         if app.screenshot.is_none() {
-            let ctx = cc.egui_ctx.clone();
+            let ctx = ctx.clone();
             crate::updater::check_in_background(&app.update, move || ctx.request_repaint());
         }
         app
@@ -196,8 +211,8 @@ impl App {
     /// The app's state without a window (also used to run a saved job silently).
     pub fn base(screenshot: Option<PathBuf>) -> Self {
         let settings = Settings::load();
-        let system_drive = system::system_drive();
         let drives = system::drives();
+        let system_drive = target_drive(&drives);
         let profiles = system::list_profiles(&system_drive);
         let me = system::current_user();
         let user_checked = profiles.iter().map(|p| p.eq_ignore_ascii_case(&me)).collect();
@@ -318,6 +333,21 @@ impl App {
         self.mode == Mode::Transfer && self.source_drive.eq_ignore_ascii_case(&self.system_drive)
     }
 
+    /// The source is the Windows that's running now (never true on a rescue disk).
+    pub fn source_is_running(&self) -> bool {
+        !system::is_winpe() && self.source_drive.eq_ignore_ascii_case(&self.system_drive)
+    }
+
+    /// Rescue disk only: restore or transfer to the Windows on another drive.
+    pub fn set_target_drive(&mut self, drive: String) {
+        self.system_drive = drive;
+        self.link_dst = 0;
+        self.links.clear();
+        self.selected_link = None;
+        self.refresh_local_profiles();
+        self.reset_job_state();
+    }
+
     fn default_paths(&self, user: Option<&str>, item: &ItemDef) -> Vec<String> {
         match self.mode {
             Mode::Restore => {
@@ -336,7 +366,7 @@ impl App {
                 let profile = user.map(|u| system::profile_root(&self.source_drive, u)).unwrap_or_default();
                 if item.kind == Kind::Wallpaper {
                     let me = system::current_user();
-                    if user.map(|u| u.eq_ignore_ascii_case(&me)).unwrap_or(false) && self.source_drive.eq_ignore_ascii_case(&self.system_drive) {
+                    if user.map(|u| u.eq_ignore_ascii_case(&me)).unwrap_or(false) && self.source_is_running() {
                         if let Some(w) = system::wallpaper_path() {
                             return vec![w];
                         }
@@ -371,7 +401,7 @@ impl App {
         if let Kind::Generated(_) = item.kind {
             match self.mode {
                 // Printers: the whole PC's, from the running Windows, and only as administrator.
-                Mode::Backup if item.scope == Scope::Public => return self.is_admin && self.source_drive.eq_ignore_ascii_case(&self.system_drive),
+                Mode::Backup if item.scope == Scope::Public => return self.is_admin && self.source_is_running(),
                 // Gathered from the running Windows for the signed-in user only.
                 Mode::Backup => return self.can_gather(user),
                 // In a restore it's found when the backup has it (checked below).
@@ -381,6 +411,9 @@ impl App {
         }
         if let Kind::Report(r) = item.kind {
             match self.mode {
+                // On a rescue disk the running Windows isn't the one being backed up: its programs
+                // are read from the drive, and its printers can't be listed.
+                Mode::Backup if system::is_winpe() => return r == items::Report::InstalledSoftware && self.can_read_old_software(),
                 Mode::Backup => return true,
                 // In a restore it's found when the backup has the list (checked below).
                 Mode::Restore => {}
@@ -404,11 +437,11 @@ impl App {
     }
 
     fn can_read_old_software(&self) -> bool {
-        self.is_admin && !self.source_drive.eq_ignore_ascii_case(&self.system_drive) && self.old_software_hive().is_file()
+        self.is_admin && !self.source_is_running() && self.old_software_hive().is_file()
     }
 
     pub fn can_gather(&self, user: &str) -> bool {
-        user.eq_ignore_ascii_case(&system::current_user()) && self.source_drive.eq_ignore_ascii_case(&self.system_drive)
+        user.eq_ignore_ascii_case(&system::current_user()) && self.source_is_running()
     }
 
     pub fn init_checks(&mut self) {
@@ -596,7 +629,7 @@ impl App {
     pub fn refresh_profiles(&mut self) {
         self.profiles = system::list_profiles(&self.source_drive);
         let me = system::current_user();
-        let same = self.source_drive.eq_ignore_ascii_case(&self.system_drive);
+        let same = self.source_is_running();
         self.user_checked = self.profiles.iter().map(|p| same && p.eq_ignore_ascii_case(&me)).collect();
         if !same && self.mode == Mode::Backup {
             self.user_checked = vec![true; self.profiles.len()];
@@ -723,7 +756,7 @@ impl App {
                 for item in &public_items {
                     if let Kind::Generated(g) = item.kind {
                         // Printers: saved from the running Windows (not from another PC's drive).
-                        if !self.source_drive.eq_ignore_ascii_case(&self.system_drive) {
+                        if !self.source_is_running() {
                             continue;
                         }
                         let stored = PathBuf::from("Public").join(item.id);
@@ -744,7 +777,16 @@ impl App {
                             items::Report::Printers => format!("PrintersList_{}.htm", date),
                         };
                         let stored = PathBuf::from("Public").join("Reports").join(&name);
-                        tasks.push(Task { label: item.label.to_string(), source: Source::Report(r), target: backup_root.join(&stored) });
+                        let source = if system::is_winpe() {
+                            if r != items::Report::InstalledSoftware || !self.can_read_old_software() {
+                                continue;
+                            }
+                            let user_hives = users.iter().map(|u| PathBuf::from(system::profile_root(&self.source_drive, u)).join("NTUSER.DAT")).collect();
+                            Source::OfflineSoftware { software_hive: self.old_software_hive(), user_hives }
+                        } else {
+                            Source::Report(r)
+                        };
+                        tasks.push(Task { label: item.label.to_string(), source, target: backup_root.join(&stored) });
                         entries.push(IndexEntry { user: None, item: item.id.to_string(), template: format!("{{D}}Users\\Public\\Desktop\\{}", name), stored: stored.to_string_lossy().to_string(), is_file: true, extra: None });
                         continue;
                     }
@@ -967,6 +1009,11 @@ impl App {
             }
         }
 
+        // On a rescue disk these would change the rescue disk's Windows, not the one restored to.
+        if system::is_winpe() {
+            apply_after.clear();
+        }
+
         let index = if self.mode == Mode::Backup {
             Some(BackupIndex {
                 app: APP_NAME.into(),
@@ -998,14 +1045,21 @@ impl App {
             set_wallpaper,
             apply_after,
             wallpaper_style,
-            use_vss: self.settings.use_vss && self.is_admin,
+            use_vss: self.settings.use_vss && self.is_admin && !system::is_winpe(),
             verify_contents: self.settings.verify_contents,
             copy_timeout: self.settings.copy_timeout_secs,
             exclude_dir_names: if self.settings.exclude_folder_names_on { items::split_patterns(&self.settings.exclude_folder_names) } else { vec![] },
             bookmarks_only: self.settings.bookmarks_only,
             keep_logs: self.settings.keep_logs,
-            // Restore / transfer: the log also goes on the signed-in user's desktop.
-            desktop_log_dir: if self.mode != Mode::Backup && self.settings.desktop_logs { Some(system::my_desktop()) } else { None },
+            // Restore / transfer: the log also goes on the signed-in user's desktop. On a rescue disk
+            // that desktop is gone after a restart, so it goes on the restored Windows' Public Desktop.
+            desktop_log_dir: if self.mode == Mode::Backup || !self.settings.desktop_logs {
+                None
+            } else if system::is_winpe() {
+                Some(PathBuf::from(&self.system_drive).join("Users").join("Public").join("Desktop"))
+            } else {
+                Some(system::my_desktop())
+            },
             event_log: self.settings.event_log,
             email: if self.settings.email.when == crate::settings::EmailWhen::Never { None } else { Some(self.settings.email.clone()) },
         }

@@ -354,7 +354,7 @@ impl App {
         painter.rect_filled(list, egui::CornerRadius::same(5), Color32::WHITE);
         painter.rect_stroke(list, egui::CornerRadius::same(5), Stroke::new(1.0, CARD_BORDER), StrokeKind::Inside);
         let me = system::current_user();
-        let same = self.source_drive.eq_ignore_ascii_case(&self.system_drive);
+        let same = self.source_is_running();
         let profiles = self.profiles.clone();
         let mut toggled: Option<usize> = None;
         let checked = self.user_checked.clone();
@@ -479,18 +479,35 @@ impl App {
         let src_title = if self.mode == Mode::Restore { "User in the backup:" } else { "Copy from user:" };
         painter.text(p.min + vec2(36.0, 18.0), Align2::LEFT_CENTER, src_title, font(17.0), INK);
         letter(p.min + vec2(half + 14.0, 18.0), "B");
-        painter.text(p.min + vec2(half + 32.0, 18.0), Align2::LEFT_CENTER, "To user on this PC:", font(17.0), INK);
+        painter.text(p.min + vec2(half + 32.0, 18.0), Align2::LEFT_CENTER, if system::is_winpe() { "To user on drive:" } else { "To user on this PC:" }, font(17.0), INK);
         // Make a new account to restore / transfer into (needs administrator).
         let nu = Rect::from_min_size(pos2(p.right() - 126.0, p.top() + 4.0), vec2(114.0, 26.0));
-        let resp = theme::button(ui, nu, "+ New user", 15.0, self.is_admin);
-        let resp = if self.is_admin {
-            resp.on_hover_text("Create a new account on this PC")
+        let pe = system::is_winpe();
+        if pe {
+            // On a rescue disk accounts can't be added to the Windows on the drive; pick that drive here.
+            let mut target = self.system_drive.clone();
+            let choices: Vec<String> = self.drives.iter().filter(|d| system::has_windows(d)).cloned().collect();
+            ui.scope_builder(UiBuilder::new().max_rect(nu), |ui| {
+                ComboBox::from_id_salt("target_drive").width(106.0).selected_text(target.clone()).show_ui(ui, |ui| {
+                    for d in &choices {
+                        ui.selectable_value(&mut target, d.clone(), drive_label(d, ""));
+                    }
+                });
+            });
+            if !target.eq_ignore_ascii_case(&self.system_drive) {
+                self.set_target_drive(target);
+            }
         } else {
-            resp.on_hover_text("Restart SafeHarbor as administrator to add accounts")
-        };
-        if resp.clicked() {
-            self.new_user = crate::app::NewUserForm::default();
-            self.modal = Some(Modal::NewUser);
+            let resp = theme::button(ui, nu, "+ New user", 15.0, self.is_admin);
+            let resp = if self.is_admin {
+                resp.on_hover_text("Create a new account on this PC")
+            } else {
+                resp.on_hover_text("Restart SafeHarbor as administrator to add accounts")
+            };
+            if resp.clicked() {
+                self.new_user = crate::app::NewUserForm::default();
+                self.modal = Some(Modal::NewUser);
+            }
         }
         let sources = self.link_sources();
         let targets = self.local_profiles.clone();
@@ -512,7 +529,7 @@ impl App {
         });
         let mut add_account = false;
         let mut refresh_targets = false;
-        let can_add = self.is_admin;
+        let can_add = self.is_admin && !pe;
         ui.scope_builder(UiBuilder::new().max_rect(Rect::from_min_size(p.min + vec2(half + 4.0, 34.0), vec2(half - 56.0, 29.0))), |ui| {
             let shown = targets.get(link_dst).cloned().unwrap_or_default();
             let combo = ComboBox::from_id_salt("link_dst").width(half - 64.0).selected_text(egui::RichText::new(shown).font(font(16.0))).show_ui(ui, |ui| {
@@ -521,7 +538,7 @@ impl App {
                 }
                 ui.separator();
                 let item = ui.add_enabled(can_add, egui::Button::selectable(false, "Add a local user account..."));
-                let item = if can_add { item } else { item.on_disabled_hover_text("Restart SafeHarbor as administrator to add accounts") };
+                let item = if can_add { item } else { item.on_disabled_hover_text(if pe { "Accounts can only be added from the installed Windows" } else { "Restart SafeHarbor as administrator to add accounts" }) };
                 if item.clicked() {
                     add_account = true;
                 }
