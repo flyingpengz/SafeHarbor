@@ -31,6 +31,7 @@ Open it up and you get three choices: **Back up**, **Restore**, or **Transfer**.
   - Game saves: My Games, Minecraft
   - Media tools: OBS, Audacity, VLC
 - **Cloud folders:** OneDrive, Dropbox, Google Drive, iCloud, MEGAsync
+- **Printers:** with their drivers and settings, on every edition of Windows including Home (run SafeHarbor as administrator). USB printers and ones Windows found by itself need connecting again; their driver is put back
 - **Public / shared data:** plus a list of installed software and printers, so you know what to reinstall
 - **Extra files and folders:** anything else you want to throw in
 

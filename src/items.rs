@@ -87,7 +87,7 @@ pub enum Gen {
     BrowserPasswords,
     /// Where the desktop icons are placed (`.reg` export of Explorer's desktop layout).
     DesktopLayout,
-    /// The PC's printers with their drivers, ports and settings (Windows' PrintBrm migration file).
+    /// The PC's printers with their drivers, ports and settings (plus Windows' PrintBrm migration file where the PC has that tool).
     Printers,
     /// Office (and QuickBooks) licence keys found on this PC.
     OfficeKeys,
