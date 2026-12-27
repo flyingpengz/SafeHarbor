@@ -10,31 +10,24 @@ jobs:
       fail-fast: false
       matrix:
         save: [yes, no]
+        copy: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - shell: powershell
         run: |
           $ErrorActionPreference = 'Continue'
-          Add-PrinterDriver -Name 'Generic / Text Only'
-          function Pid { (Get-CimInstance Win32_Service -Filter "Name='Spooler'").ProcessId }
-          foreach ($i in 1..8) {
-            Add-PrinterPort -Name SH_Test -PrinterHostAddress 192.0.2.10 -PortNumber 9101
-            Add-Printer -Name 'SH test' -DriverName 'Generic / Text Only' -PortName SH_Test
-            $a = Pid
+          function SpoolPid { (Get-CimInstance Win32_Service -Filter "Name='Spooler'").ProcessId }
+          foreach ($i in 1..10) {
+            powershell -NoProfile -Command "Add-PrinterDriver -Name 'Generic / Text Only'; Add-PrinterPort -Name SH_Test -PrinterHostAddress 192.0.2.10 -PortNumber 9101; Add-Printer -Name 'SH test' -DriverName 'Generic / Text Only' -PortName SH_Test -Comment hello; Set-PrintConfiguration -PrinterName 'SH test' -PaperSize A5"
+            powershell -NoProfile -Command "(Get-PrintConfiguration -PrinterName 'SH test').PaperSize"
+            $a = SpoolPid
             if ('${{ matrix.save }}' -eq 'yes') {
               $env:SH_DIR = "$env:TEMP\sh$i"; mkdir $env:SH_DIR | Out-Null
               powershell -NoProfile -ExecutionPolicy Bypass -File src\printers_backup.ps1
             }
-            $b = Pid
-            Remove-Printer -Name 'SH test'
-            foreach ($t in 1..10) {
-              $e = $null
-              $seen = [bool](Get-PrinterPort -Name SH_Test -ErrorAction SilentlyContinue)
-              Remove-PrinterPort -Name SH_Test -ErrorAction SilentlyContinue -ErrorVariable e
-              "round $i try $t port-seen=$seen error=[$($e | Select-Object -First 1)]"
-              if (-not $e) { break }
-              Start-Sleep 2
-            }
-            "round $i spooler $a / $b / $(Pid) $((Get-Service Spooler).Status)"
+            $b = SpoolPid
+            powershell -NoProfile -Command "Remove-Printer -Name 'SH test'; Start-Sleep 2; foreach (`$t in 1..8) { `$e=`$null; `$seen=[bool](Get-PrinterPort -Name SH_Test -ErrorAction SilentlyContinue); Remove-PrinterPort -Name SH_Test -ErrorAction SilentlyContinue -ErrorVariable e; 'round $i try ' + `$t + ' seen=' + `$seen + ' error=[' + (`$e | Select-Object -First 1) + ']'; if (-not `$e) { break }; Start-Sleep 2 }; Remove-PrinterDriver -Name 'Generic / Text Only'"
+            "round $i spooler $a / $b / $(SpoolPid) $((Get-Service Spooler).Status)"
           }
           Get-WinEvent -FilterHashtable @{LogName='System','Application'; StartTime=(Get-Date).AddMinutes(-15)} -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'spool' } | Format-List TimeCreated,Id,Message
+          exit 0
