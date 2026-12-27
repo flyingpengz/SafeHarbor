@@ -17,6 +17,7 @@ mod creds;
 mod engine;
 mod items;
 mod jobs;
+mod lively;
 mod mozilla;
 mod pages;
 mod settings;

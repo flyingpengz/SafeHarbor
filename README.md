@@ -30,6 +30,7 @@ Open it up and you get three choices: **Back up**, **Restore**, or **Transfer**.
   - Chat apps: Discord, Slack, Signal, Telegram, Teams, WhatsApp, Zoom
   - Game saves: My Games, Minecraft
   - Media tools: OBS, Audacity, VLC
+  - Lively Wallpaper: your wallpaper library, settings, and which wallpaper is on which screen (Store and installer versions). Lively itself has to be installed on the new PC
 - **Cloud folders:** OneDrive, Dropbox, Google Drive, iCloud, MEGAsync
 - **Printers:** with their drivers and settings, on every edition of Windows including Home (run SafeHarbor as administrator). USB printers and ones Windows found by itself need connecting again; their driver is put back
 - **Public / shared data:** plus a list of installed software and printers, so you know what to reinstall

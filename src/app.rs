@@ -3,6 +3,7 @@
 
 use crate::engine::{self, AfterJob, BackupIndex, IndexEntry, JobHandle, JobSpec, Mode, OnExists, Source, Task};
 use crate::items::{self, Category, ItemDef, Kind, Scope, CATALOG};
+use crate::lively::{self, Moved};
 use crate::settings::Settings;
 use crate::system;
 use std::collections::HashMap;
@@ -701,6 +702,9 @@ impl App {
         // Restored settings to apply once copied (signed-in user only).
         let mut apply_after: Vec<(items::Gen, PathBuf)> = Vec::new();
         let mut wallpaper_style: Option<(String, String)> = None;
+        // Lively Wallpaper: data to adjust once copied, and its caches to leave out.
+        let mut lively_moved: Vec<Moved> = Vec::new();
+        let mut lively_left_out: Vec<PathBuf> = Vec::new();
         let me = system::current_user();
         let mut entries = Vec::new();
         let date = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -749,6 +753,11 @@ impl App {
                             // The wallpaper's fit (Fill, Fit, Tile...), read from the signed-in user's settings.
                             let extra = if item.kind == Kind::Wallpaper && self.can_gather(user) { system::wallpaper_style().map(|(s, t)| format!("{s},{t}")) } else { None };
                             tasks.push(Task { label: format!("{} - {}", user, item.label), source, target: backup_root.join(&stored) });
+                            if item.id == lively::ITEM {
+                                let plan = lively::plan(Path::new(src), &self.source_drive, &self.system_drive);
+                                lively_left_out.extend(plan.leave_out);
+                                tasks.extend(plan.copies.into_iter().map(|(source, to)| Task { label: format!("{} - {}", user, item.label), source, target: backup_root.join(&stored).join(to) }));
+                            }
                             entries.push(IndexEntry { user: Some(user.clone()), item: item.id.to_string(), template, stored: stored.to_string_lossy().to_string(), is_file, extra });
                         }
                     }
@@ -906,6 +915,14 @@ impl App {
                                             }
                                         }
                                         if self.restore_to_original {
+                                            if entry.item == lively::ITEM {
+                                                // Data of both versions goes back to both; otherwise to the one that's installed.
+                                                let only = index.entries.iter().filter(|e| e.item == entry.item && e.user == entry.user).count() == 1;
+                                                let template = if only && lively::TEMPLATES.contains(&entry.template.as_str()) { lively::target_template(&entry.template, &profile, &self.system_drive) } else { &entry.template };
+                                                let to = PathBuf::from(items::resolve(template, &profile, &self.system_drive));
+                                                lively_moved.push(Moved::new(&root.join(&entry.stored), &to, u, &profile, &self.system_drive, t.eq_ignore_ascii_case(&me)));
+                                                return to;
+                                            }
                                             PathBuf::from(items::resolve(&entry.template, &profile, &self.system_drive))
                                         } else {
                                             folder_path(&self.restore_location).join(t).join(&entry.item).join(&leaf)
@@ -948,7 +965,9 @@ impl App {
                     let dst_profile = system::profile_root(&self.system_drive, dst_user);
                     let src_profile = system::profile_root(&self.source_drive, src_user);
                     for item in &user_items {
-                        for src in self.sources_not_covered(src_user, item, &user_items) {
+                        let sources = self.sources_not_covered(src_user, item, &user_items);
+                        let only = sources.len() == 1;
+                        for src in sources {
                             let target = if item.kind == Kind::Wallpaper {
                                 let w = PathBuf::from(items::resolve("{P}Pictures\\Wallpaper", &dst_profile, &self.system_drive))
                                     .join(Path::new(&src).file_name().unwrap_or_default());
@@ -961,13 +980,23 @@ impl App {
                                 w
                             } else {
                                 match item.paths.iter().find(|t| items::resolve(t, &src_profile, &self.source_drive).eq_ignore_ascii_case(&src)) {
+                                    Some(t) if item.id == lively::ITEM && only => PathBuf::from(items::resolve(lively::target_template(t, &dst_profile, &self.system_drive), &dst_profile, &self.system_drive)),
                                     Some(t) => PathBuf::from(items::resolve(t, &dst_profile, &self.system_drive)),
                                     // A file picked by hand goes where the program looks for it.
                                     None if item.kind == Kind::File => PathBuf::from(items::resolve(item.paths[0], &dst_profile, &self.system_drive)),
                                     None => PathBuf::from(&dst_profile).join(item.id),
                                 }
                             };
-                            tasks.push(Task { label: format!("{} => {} - {}", src_user, dst_user, item.label), source: make_source(item, &src), target });
+                            let label = format!("{} => {} - {}", src_user, dst_user, item.label);
+                            tasks.push(Task { label: label.clone(), source: make_source(item, &src), target: target.clone() });
+                            if item.id == lively::ITEM {
+                                let plan = lively::plan(Path::new(&src), &self.source_drive, &self.system_drive);
+                                let mut moved = Moved::new(Path::new(&src), &target, src_user, &dst_profile, &self.system_drive, dst_user.eq_ignore_ascii_case(&me));
+                                moved.from_library = plan.library;
+                                lively_moved.push(moved);
+                                lively_left_out.extend(plan.leave_out);
+                                tasks.extend(plan.copies.into_iter().map(|(source, to)| Task { label: label.clone(), source, target: target.join(to) }));
+                            }
                         }
                     }
                 }
@@ -1031,7 +1060,7 @@ impl App {
             mode: self.mode,
             tasks,
             exclude_files: if self.exclude_files_on { items::split_patterns(&self.exclude_files) } else { vec![] },
-            exclude_dirs: if self.exclude_folders_on { self.exclude_folders.iter().map(PathBuf::from).collect() } else { vec![] },
+            exclude_dirs: self.exclude_folders.iter().filter(|_| self.exclude_folders_on).map(PathBuf::from).chain(lively_left_out).collect(),
             skip_browser_cache: self.skip_browser_cache,
             on_exists: self.on_exists,
             purge: self.purge && self.mode == Mode::Backup,
@@ -1045,6 +1074,7 @@ impl App {
             set_wallpaper,
             apply_after,
             wallpaper_style,
+            lively: lively_moved,
             use_vss: self.settings.use_vss && self.is_admin && !system::is_winpe(),
             verify_contents: self.settings.verify_contents,
             copy_timeout: self.settings.copy_timeout_secs,
@@ -1240,6 +1270,80 @@ mod tests {
             let label = format!("{user} - Windows desktop");
             assert!(spec.tasks.iter().any(|t| t.label == label), "{user}'s desktop is missing");
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    fn run(app: &App) {
+        let spec = app.build_spec();
+        assert!(!spec.tasks.is_empty());
+        let handle = engine::start(spec, || {});
+        for _ in 0..600 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let p = handle.progress.lock().unwrap();
+            if p.phase == engine::Phase::Done {
+                assert_eq!((p.failed_files, p.errors, p.warnings), (0, 0, 0), "{:#?}", p.log);
+                return;
+            }
+        }
+        panic!("the job didn't finish");
+    }
+
+    /// Lively Wallpaper from backup to another person's profile: a linked video and a moved library
+    /// come along, caches don't, and the paths point to the new profile.
+    #[cfg(windows)]
+    #[test]
+    fn lively_wallpaper_backup_and_restore() {
+        use serde_json::{json, Value};
+        let base = std::env::temp_dir().join(format!("sh_lively_job_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data = |user: &str| base.join("Users").join(user).join("AppData\\Local\\Lively Wallpaper");
+        let (walls, video) = (base.join("walls"), base.join("clips").join("sea.mp4"));
+        let linked = "SaveData\\wptmp\\abc";
+        for d in [data("Ann").join("WebView2"), walls.join(linked), walls.join("wallpapers\\rain"), base.join("clips"), base.join("Users\\Bob\\Desktop")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let put = |p: PathBuf, v: Value| std::fs::write(p, v.to_string()).unwrap();
+        let get = |p: PathBuf| -> Value { serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap() };
+        std::fs::write(&video, b"video").unwrap();
+        std::fs::write(walls.join("private.txt"), b"not Lively's").unwrap();
+        std::fs::write(data("Ann").join("WebView2\\cache"), b"x").unwrap();
+        put(data("Ann").join("Settings.json"), json!({ "WallpaperDir": walls }));
+        put(data("Ann").join("WallpaperLayout.json"), json!([{ "LivelyInfoPath": walls.join(linked) }]));
+        put(walls.join(linked).join("LivelyInfo.json"), json!({ "Type": 7, "IsAbsolutePath": true, "FileName": video }));
+        put(walls.join("wallpapers\\rain\\LivelyInfo.json"), json!({ "Type": 1, "IsAbsolutePath": false, "FileName": "index.html" }));
+
+        let mut app = App::base(None);
+        app.source_drive = format!("{}\\", base.display());
+        app.system_drive = app.source_drive.clone();
+        app.refresh_profiles();
+        app.user_checked = app.profiles.iter().map(|p| p == "Ann").collect();
+        app.backup_location = base.join("out").display().to_string();
+        app.use_subfolder = false;
+        app.init_checks();
+        assert!(app.is_checked(lively::ITEM));
+        app.checked.retain(|id, _| *id == lively::ITEM);
+        run(&app);
+        let root = app.backup_root();
+        // Only the backup is left, as on a new PC.
+        for d in [&walls, &base.join("clips"), &data("Ann")] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
+
+        app.mode = Mode::Restore;
+        app.restore_to_original = true;
+        app.index = BackupIndex::load(&engine::index_file(&root)).map(|i| (root, i));
+        app.links = vec![("Ann".into(), "Bob".into())];
+        app.init_checks();
+        app.checked.retain(|id, _| *id == lively::ITEM);
+        run(&app);
+
+        let library = data("Bob").join("Library");
+        assert_eq!(get(data("Bob").join("Settings.json"))["WallpaperDir"], json!(library));
+        assert_eq!(get(data("Bob").join("WallpaperLayout.json"))[0]["LivelyInfoPath"], json!(library.join(linked)));
+        assert_eq!(get(library.join(linked).join("LivelyInfo.json"))["FileName"], "sea.mp4");
+        assert!(library.join(linked).join("sea.mp4").is_file() && library.join("wallpapers\\rain\\LivelyInfo.json").is_file());
+        assert!(!library.join("private.txt").exists() && !data("Bob").join("WebView2").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 }
