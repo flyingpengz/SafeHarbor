@@ -69,6 +69,14 @@ Your browser or antivirus might also give it a side-eye on download. SafeHarbor 
 
 **Run it as administrator** if you want to back up other users' profiles or files Windows has locked down. The home screen tells you whether it has admin.
 
+### On a rescue disk (Hiren's BootCD PE)
+
+If a PC won't start, you can run SafeHarbor from Hiren's BootCD PE or another Windows PE disk. Put `safeharbor.exe` on a USB stick, boot the rescue disk and run it. It needs no graphics driver there.
+
+It looks for the Windows installed on the PC's own drives and uses that one, not the rescue disk's. For a restore or transfer you can pick which drive to copy to, next to "To user on drive". Things that only work from inside a running Windows (saved passwords, Wi-Fi keys, printers, new accounts, scheduled backups) aren't available there. Save your backup to a real drive: the rescue disk's `X:` drive is only memory and is wiped when you restart.
+
+A drive locked with BitLocker has to be unlocked first.
+
 ### Checking your download (optional)
 
 Each release also has a `safeharbor.exe.sha256` file. You don't need it to run SafeHarbor. The built-in updater uses it, and you can use it too if you want to make sure your download is the real thing. In PowerShell:

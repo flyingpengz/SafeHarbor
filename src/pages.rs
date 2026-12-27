@@ -198,7 +198,8 @@ impl App {
         let path_rect = Rect::from_min_max(pos2(r.left() + 6.0, r.top() + 39.0), pos2(r.right() - 6.0, r.bottom() - 6.0));
         if let Kind::Report(_) = item.kind {
             let note = match (self.mode, found) {
-                (Mode::Backup, _) => "Saved as a list in the backup, so you know what to reinstall",
+                (Mode::Backup, false) => "Can't be read from a rescue disk",
+                (Mode::Backup, true) => "Saved as a list in the backup, so you know what to reinstall",
                 (Mode::Restore, true) => "Copied to the Public Desktop (every user sees it)",
                 (Mode::Restore, false) => "Not in this backup",
                 (Mode::Transfer, true) => "The old PC's programs, saved to the Public Desktop",
@@ -211,6 +212,7 @@ impl App {
         if let Kind::Generated(g) = item.kind {
             use crate::items::Gen;
             let note = match (self.mode, found, g) {
+                (Mode::Restore, true, _) if crate::system::is_winpe() => "Copied, not applied: apply it later from the installed Windows",
                 (Mode::Restore, true, Gen::Printers) => "Put back automatically (needs administrator)",
                 (Mode::Restore, true, Gen::WifiKeys | Gen::DesktopLayout | Gen::WindowsCredentials | Gen::MappedDrives | Gen::Accessibility | Gen::RdpHistory | Gen::Putty) => {
                     "Put back automatically for the signed-in user"
@@ -646,6 +648,7 @@ impl App {
         }
         // Backups can also run later on their own (Task Scheduler) or from a script.
         if self.mode == Mode::Backup
+            && !crate::system::is_winpe()
             && theme::button(ui, Rect::from_min_size(pos2(area.right() - 168.0 - 150.0, bottom), vec2(142.0, 32.0)), "Schedule...", 18.0, true)
                 .on_hover_text("Run this backup later, or every day or week, with no window")
                 .clicked()

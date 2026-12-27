@@ -8,6 +8,9 @@
 //! `--job <file.json>` runs a saved backup job (see jobs.rs): with `--silent` there is no window
 //! (for Task Scheduler; exit code 0 done, 1 with errors, 2 not run), without it the window opens
 //! and the job starts straight away.
+//!
+//! `--software` draws the window without the graphics card (see soft.rs). Rescue disks like Hiren's
+//! BootCD PE always use it, and SafeHarbor restarts itself with it when the graphics card fails.
 
 mod app;
 mod creds;
@@ -17,6 +20,8 @@ mod jobs;
 mod mozilla;
 mod pages;
 mod settings;
+#[cfg(any(windows, test))]
+mod soft;
 mod system;
 mod theme;
 mod ui;
@@ -24,10 +29,20 @@ mod updater;
 
 use std::path::PathBuf;
 
+/// Draw the window without the graphics card.
+#[cfg(windows)]
+const SOFTWARE_FLAG: &str = "--software";
+
 struct Runner(app::App);
 
 impl eframe::App for Runner {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.frame(ui);
+    }
+}
+
+impl Runner {
+    fn frame(&mut self, ui: &mut egui::Ui) {
         self.0.draw(ui);
         let ctx = ui.ctx().clone();
         if let Some(shot) = &mut self.0.screenshot {
@@ -117,13 +132,43 @@ fn main() -> eframe::Result {
     if let Some(icon) = theme::window_icon() {
         viewport = viewport.with_icon(icon);
     }
-    if screenshot.is_some() {
+    let taking_screenshot = screenshot.is_some();
+    if taking_screenshot {
         viewport = viewport.with_active(false);
         #[cfg(windows)]
         {
             viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom);
         }
     }
+    let page = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).cloned();
+    let make_app = move |ctx: &egui::Context| {
+        let mut app = app::App::new(ctx, screenshot);
+        if let Some(p) = page {
+            app.preview_page(&p);
+        }
+        // A saved job: load it and start as soon as the window is up.
+        if let Some(job) = job_file {
+            match jobs::load(&job).and_then(|j| app.apply_job(&j)) {
+                Ok(()) => {
+                    app.autostart = true;
+                    app.modal = None;
+                }
+                Err(e) => app.modal = Some(app::Modal::Message(format!("The saved job couldn't be loaded: {e}"))),
+            }
+        }
+        Runner(app)
+    };
+
+    // Rescue disks have no graphics driver that eframe can use, so the window is drawn in software.
+    #[cfg(windows)]
+    if system::is_winpe() || args.iter().any(|a| a.eq_ignore_ascii_case(SOFTWARE_FLAG)) {
+        if let Err(e) = soft::run(viewport, make_app) {
+            report_error("SafeHarbor couldn't start", &format!("SafeHarbor {} couldn't open its window:\n\n{e}", env!("CARGO_PKG_VERSION")));
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     let mut options = eframe::NativeOptions { viewport, ..Default::default() };
     // Use DirectX 12 (with Windows' built-in WARP software renderer as the last resort) and
     // OpenGL, but skip Vulkan: some Intel graphics drivers (igvk64.dll) crash the whole app
@@ -134,7 +179,7 @@ fn main() -> eframe::Result {
             setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::GL;
         }
     }
-    if screenshot.is_some() {
+    if taking_screenshot {
         options.run_and_return = true;
         #[cfg(target_os = "macos")]
         {
@@ -144,28 +189,16 @@ fn main() -> eframe::Result {
             }));
         }
     }
-    let page = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).cloned();
-    let result = eframe::run_native(
-        app::APP_NAME,
-        options,
-        Box::new(move |cc| {
-            let mut app = app::App::new(cc, screenshot);
-            if let Some(p) = page {
-                app.preview_page(&p);
-            }
-            // A saved job: load it and start as soon as the window is up.
-            if let Some(job) = job_file {
-                match jobs::load(&job).and_then(|j| app.apply_job(&j)) {
-                    Ok(()) => {
-                        app.autostart = true;
-                        app.modal = None;
-                    }
-                    Err(e) => app.modal = Some(app::Modal::Message(format!("The saved job couldn't be loaded: {e}"))),
-                }
-            }
-            Ok(Box::new(Runner(app)))
-        }),
-    );
+    let result = eframe::run_native(app::APP_NAME, options, Box::new(move |cc| Ok(Box::new(make_app(&cc.egui_ctx)))));
+    #[cfg(windows)]
+    if result.is_err() {
+        // No usable graphics driver: try again without one. (A window system can only be started
+        // once per process, so this takes a new one.)
+        let again = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(&args[1..]).arg(SOFTWARE_FLAG).spawn());
+        if again.is_ok() {
+            return Ok(());
+        }
+    }
     if let Err(e) = &result {
         report_error(
             "SafeHarbor couldn't start",
