@@ -2,6 +2,7 @@ name: Rescue disk test (temporary)
 on:
   push:
     branches: [claude/project-thread-ea5h45]
+concurrency: { group: pe, cancel-in-progress: true }
 permissions:
   contents: read
 jobs:
@@ -42,6 +43,7 @@ jobs:
           @echo off
           wpeinit
           for %%d in (C D E F G H I) do if exist %%d:\sh.tag set T=%%d:
+          %T%
           start "" %T%\old.exe
           ping -n 25 127.0.0.1 >nul
           tasklist > %T%\out\old-tasks.txt
