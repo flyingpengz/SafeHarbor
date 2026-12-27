@@ -7,6 +7,7 @@
 #![allow(deprecated)] // filetime::set_file_mtime also works on folders, which std::fs::set_times does not on Windows
 
 use crate::items::{self, Gen, Report};
+use crate::lively::{self, Moved};
 use crate::system;
 use serde::{Deserialize, Serialize};
 use crate::settings::{EmailSettings, LogKeep};
@@ -237,6 +238,8 @@ pub struct JobSpec {
     pub apply_after: Vec<(Gen, PathBuf)>,
     /// The old PC's wallpaper fit (WallpaperStyle, TileWallpaper), applied with `set_wallpaper`.
     pub wallpaper_style: Option<(String, String)>,
+    /// Restore/transfer: Lively Wallpaper data to adjust to this PC once it's copied.
+    pub lively: Vec<Moved>,
     /// Copy files in use from a Volume Shadow Copy snapshot.
     pub use_vss: bool,
     /// Compare every copy with its original byte for byte.
@@ -705,6 +708,13 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
         }
     }
 
+    // Lively Wallpaper must not run while its files are replaced.
+    let lively_originals: Vec<lively::Originals> = spec.lively.iter().map(Moved::originals).collect();
+    let reopen_lively = if !ctx.cancelled() && spec.lively.iter().any(|l| l.signed_in) { lively::close() } else { None };
+    if reopen_lively.is_some() {
+        ctx.log(Level::Info, "Lively Wallpaper was closed while its files are put back");
+    }
+
     // 4. Copy.
     let mut policy = spec.on_exists;
     let mut last_label = usize::MAX;
@@ -801,6 +811,28 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
                 Err(e) => ctx.log(Level::Warning, format!("Could not set the desktop wallpaper ({})", e)),
             }
         }
+    }
+
+    // Lively Wallpaper: the new user name, folders and screens, then start it again if it was running.
+    if !ctx.cancelled() {
+        for (l, originals) in spec.lively.iter().zip(&lively_originals) {
+            if originals.is_empty() {
+                continue;
+            }
+            let screens = if l.signed_in { lively::screens() } else { Vec::new() };
+            match l.adjust(originals, &screens) {
+                Ok(n) => ctx.log(Level::Ok, format!("Lively Wallpaper: {} wallpaper(s) and the settings are in \"{}\"", n, l.to.display())),
+                Err(e) => ctx.log(Level::Warning, format!("Lively Wallpaper: {e}")),
+            }
+            if !l.installed {
+                ctx.log(Level::Info, "Lively Wallpaper isn't installed here yet. Install it and it will start with these wallpapers.");
+            } else if l.signed_in && reopen_lively.is_none() {
+                ctx.log(Level::Info, "Open Lively Wallpaper to see the wallpapers again");
+            }
+        }
+    }
+    if let Some(what) = &reopen_lively {
+        lively::open(what);
     }
 
     // 8. Put back restored Wi-Fi networks and desktop icon layout.
@@ -1692,6 +1724,7 @@ mod tests {
             set_wallpaper: None,
             apply_after: vec![],
             wallpaper_style: None,
+            lively: vec![],
             use_vss: false,
             verify_contents: false,
             copy_timeout: 0,
@@ -1749,6 +1782,7 @@ mod tests {
             set_wallpaper: None,
             apply_after: vec![],
             wallpaper_style: None,
+            lively: vec![],
             use_vss: false,
             verify_contents: false,
             copy_timeout: 0,

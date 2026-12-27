@@ -427,6 +427,8 @@ pub static CATALOG: &[ItemDef] = &[
     user("Audacity", "Audacity settings", Misc, &["{P}AppData\\Roaming\\audacity"], false, ("Au", ORA)),
     user("VLC", "VLC settings", Misc, &["{P}AppData\\Roaming\\vlc"], false, ("VL", ORA)),
     user("DaVinci", "DaVinci Resolve projects & settings", Misc, &["{P}AppData\\Roaming\\Blackmagic Design\\DaVinci Resolve"], false, ("DV", RED)),
+    // Its linked videos and moved library are added when the job is built (see lively.rs).
+    user(crate::lively::ITEM, "Lively Wallpaper (wallpapers & settings)", Misc, crate::lively::TEMPLATES, true, ("LW", PUR)),
     user("Everything", "Everything (search) settings", Misc, &["{P}AppData\\Roaming\\Everything"], false, ("Ev", ORA)),
     user("SyncBack", "SyncBack profiles & settings", Misc, &["{P}AppData\\Local\\2BrightSparks"], false, ("SB", ORA)),
     // Remote access & VPN
