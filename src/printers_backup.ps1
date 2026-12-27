@@ -16,7 +16,7 @@ try {
         $d = Get-PrinterDriver -Name $name -ErrorAction SilentlyContinue | Where-Object { $_.PrinterEnvironment -eq $native } | Select-Object -First 1
         if ($d -and $d.InfPath -and (Test-Path -LiteralPath $d.InfPath)) {
             $package = Split-Path -Parent $d.InfPath
-            # Windows' own drivers have no signature file here, and are on every PC already.
+            # Only a package with its signature file can be installed on another PC.
             if ($package -like '*\DriverStore\FileRepository\*' -and (Get-ChildItem -LiteralPath $package -Filter *.cat)) {
                 $folder = Split-Path -Leaf $package
                 if (-not (Test-Path -LiteralPath "$dir\drivers\$folder")) { Copy-Item -LiteralPath $package -Destination "$dir\drivers\$folder" -Recurse }
