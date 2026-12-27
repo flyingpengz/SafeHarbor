@@ -26,8 +26,46 @@ pub fn computer_name() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into())
 }
 
+/// The signed-in user's profile folder name. It can differ from the account name (a renamed
+/// account, or "Sam.OFFICE" on a domain), and profiles are listed by folder.
 pub fn current_user() -> String {
-    std::env::var("USERNAME").unwrap_or_default()
+    let account = std::env::var("USERNAME").unwrap_or_default();
+    std::env::var("USERPROFILE").ok().and_then(|p| profile_folder_name(&p)).unwrap_or(account)
+}
+
+/// `C:\Users\Sam.OFFICE` -> `Sam.OFFICE` (None when it isn't in a Users folder).
+fn profile_folder_name(profile: &str) -> Option<String> {
+    let mut parts = profile.trim_end_matches('\\').rsplit('\\');
+    let name = parts.next().filter(|n| !n.is_empty())?;
+    parts.next().filter(|p| p.eq_ignore_ascii_case("Users"))?;
+    Some(name.to_string())
+}
+
+/// A text value from the signed-in user's registry, as stored (`%VARS%` not expanded). Read
+/// directly: `reg query` prints in the console's code page, which garbles accents in paths.
+#[cfg(windows)]
+fn user_reg_text(subkey: &str, value: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ};
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (sk, v) = (wide(subkey), wide(value));
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
+    let mut size: u32 = 0;
+    unsafe {
+        if RegGetValueW(HKEY_CURRENT_USER, sk.as_ptr(), v.as_ptr(), flags, std::ptr::null_mut(), std::ptr::null_mut(), &mut size) != 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+        if RegGetValueW(HKEY_CURRENT_USER, sk.as_ptr(), v.as_ptr(), flags, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size) != 0 {
+            return None;
+        }
+        let text = String::from_utf16_lossy(&buf);
+        Some(text.split('\0').next().unwrap_or("").trim().to_string()).filter(|t| !t.is_empty())
+    }
+}
+
+#[cfg(not(windows))]
+fn user_reg_text(_subkey: &str, _value: &str) -> Option<String> {
+    None
 }
 
 /// Drive roots that exist (A: .. Z:), plus any previous Windows kept in `Windows.old` after an
@@ -104,7 +142,8 @@ pub fn relaunch_as_admin() -> bool {
 /// Free bytes on the drive holding `path` (walks up to an existing folder).
 pub fn free_space(path: &Path) -> Option<u64> {
     let mut p: PathBuf = path.to_path_buf();
-    while !p.exists() {
+    // Windows wants a folder here: for a file already in the target it would answer nothing.
+    while !p.is_dir() {
         p = p.parent()?.to_path_buf();
     }
     #[cfg(windows)]
@@ -162,8 +201,8 @@ fn find_known_folder(profile: &str, name: &str) -> Option<String> {
             "Downloads" => "{374DE290-123F-4565-9164-39C4925E467B}",
             _ => return None,
         };
-        if let Some(raw) = shell_folders().get(&value_name.to_lowercase()) {
-            let path = expand_env(raw, profile);
+        if let Some(raw) = user_reg_text(r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders", value_name) {
+            let path = expand_env(&raw, profile);
             if Path::new(&path).is_dir() {
                 return if path.trim_end_matches('\\').eq_ignore_ascii_case(&profile_path.join(name).to_string_lossy()) {
                     None
@@ -190,31 +229,6 @@ fn find_known_folder(profile: &str, name: &str) -> Option<String> {
         .collect();
     onedrives.sort();
     onedrives.into_iter().map(|d| d.join(name)).find(|d| d.is_dir()).map(|d| d.to_string_lossy().to_string())
-}
-
-/// The signed-in user's "User Shell Folders" (value name in lower case -> raw path).
-fn shell_folders() -> &'static std::collections::HashMap<String, String> {
-    use std::sync::OnceLock;
-    static MAP: OnceLock<std::collections::HashMap<String, String>> = OnceLock::new();
-    MAP.get_or_init(|| {
-        let mut map = std::collections::HashMap::new();
-        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders";
-        if let Ok(out) = hidden(Command::new("reg").args(["query", key])).output() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                for kind in ["REG_EXPAND_SZ", "REG_SZ"] {
-                    if let Some(idx) = line.find(&format!("    {kind}    ")) {
-                        let name = line[..idx].trim().to_lowercase();
-                        let value = line[idx + kind.len() + 8..].trim().to_string();
-                        if !name.is_empty() && !value.is_empty() {
-                            map.insert(name, value);
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        map
-    })
 }
 
 /// Expand `%VARS%` in a registry path; `%USERPROFILE%` becomes the given profile folder.
@@ -418,19 +432,7 @@ pub fn set_wallpaper(path: &Path) -> Result<(), String> {
 
 /// The current user's wallpaper file, from the Windows settings.
 pub fn wallpaper_path() -> Option<String> {
-    let out = hidden(Command::new("reg").args(["query", r"HKCU\Control Panel\Desktop", "/v", "WallPaper"]))
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        if let Some(idx) = line.find("REG_SZ") {
-            let v = line[idx + 6..].trim();
-            if !v.is_empty() {
-                return Some(v.to_string());
-            }
-        }
-    }
-    None
+    user_reg_text(r"Control Panel\Desktop", "WallPaper")
 }
 
 pub fn play_sound() {
@@ -1010,6 +1012,14 @@ pub fn human_size(bytes: u64) -> String {
 #[cfg(test)]
 mod user_name_tests {
     use super::valid_user_name;
+    #[test]
+    fn profile_folder_names() {
+        use super::profile_folder_name;
+        assert_eq!(profile_folder_name(r"C:\Users\Sam.OFFICE").as_deref(), Some("Sam.OFFICE"));
+        assert_eq!(profile_folder_name(r"C:\Users\Sam\").as_deref(), Some("Sam"));
+        assert_eq!(profile_folder_name(r"C:\Windows\system32\config\systemprofile"), None);
+    }
+
     #[test]
     fn user_names() {
         assert!(valid_user_name("Sam").is_ok());

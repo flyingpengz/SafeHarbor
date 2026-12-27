@@ -221,13 +221,20 @@ impl App {
         let name = valid_job_name(name)?;
         let file = self.save_job_file(&name)?;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let text = format!(
-            "@echo off\r\nrem SafeHarbor backup job \"{name}\". Run it as administrator.\r\n\"{}\" --job \"{}\" --silent\r\nexit /b %ERRORLEVEL%\r\n",
-            exe.display(),
-            file.display()
-        );
-        std::fs::write(script, text).map_err(|e| e.to_string())
+        std::fs::write(script, script_text(&name, &exe, &file)).map_err(|e| e.to_string())
     }
+}
+
+/// The batch file's text. `chcp 65001` makes Windows read the paths as UTF-8 (accents in a user
+/// name), and a "%" in a path is doubled so it isn't taken for a variable.
+fn script_text(name: &str, exe: &Path, job: &Path) -> String {
+    let esc = |s: String| s.replace('%', "%%");
+    format!(
+        "@echo off\r\nchcp 65001 >nul\r\nrem SafeHarbor backup job \"{}\". Run it as administrator.\r\n\"{}\" --job \"{}\" --silent\r\nexit /b %ERRORLEVEL%\r\n",
+        esc(name.to_string()),
+        esc(exe.display().to_string()),
+        esc(job.display().to_string())
+    )
 }
 
 pub fn load(path: &Path) -> Result<JobFile, String> {
@@ -293,6 +300,14 @@ mod tests {
         assert!(valid_job_name("  ").is_err());
         assert!(valid_job_name("a/b").is_err());
         assert!(valid_job_name("end.").is_err());
+    }
+
+    #[test]
+    fn script_paths_survive_the_command_prompt() {
+        let text = script_text("100% backup", Path::new("C:\\José\\safeharbor.exe"), Path::new("C:\\jobs\\100% backup.json"));
+        assert!(text.contains("chcp 65001"));
+        assert!(text.contains("\"C:\\jobs\\100%% backup.json\""));
+        assert!(text.contains("%ERRORLEVEL%"));
     }
 
     #[test]

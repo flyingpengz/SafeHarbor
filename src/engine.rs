@@ -40,6 +40,8 @@ pub const CHUNK: usize = 1 << 20;
 pub const PROGRESS_MAX: u32 = 10_000;
 /// How many extra attempts to make after a failed copy.
 pub const RETRIES: u32 = 1;
+/// How many unreadable folders are named in the log for one item (the rest are counted).
+const MAX_UNREADABLE_LOGGED: usize = 20;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Mode {
@@ -187,6 +189,29 @@ pub fn find_backups(root: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// `path` is `folder` or somewhere inside it (without letter case, as Windows compares).
+fn path_within(path: &Path, folder: &Path) -> bool {
+    let parts = |p: &Path| p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
+    parts(path).starts_with(&parts(folder))
+}
+
+/// Backups made on earlier days that a folder being backed up now would copy again (say, backups
+/// kept in Documents): without leaving them out, every backup would hold all the ones before it.
+fn earlier_backups(location: &Path, tasks: &[Task]) -> Vec<PathBuf> {
+    let sources: Vec<&Path> = tasks
+        .iter()
+        .filter_map(|t| match &t.source {
+            Source::Dir { path, .. } | Source::File(path) => Some(path.as_path()),
+            _ => None,
+        })
+        .collect();
+    if !sources.iter().any(|s| path_within(location, s)) {
+        return Vec::new();
+    }
+    // A folder picked from inside an old backup is still copied.
+    find_backups(location).into_iter().filter(|b| !sources.iter().any(|s| path_within(s, b))).collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct JobSpec {
     pub mode: Mode,
@@ -202,6 +227,8 @@ pub struct JobSpec {
     pub after: AfterJob,
     /// Backup folder (backup mode): logs and the index go here.
     pub backup_root: Option<PathBuf>,
+    /// The folder the backups are kept in (the dated backup folder is somewhere below it).
+    pub backup_location: Option<PathBuf>,
     pub index: Option<BackupIndex>,
     /// Restore/transfer: a wallpaper picture to set as the signed-in user's desktop background
     /// once everything is copied.
@@ -277,6 +304,8 @@ pub struct Progress {
     pub copied_bytes: u64,
     pub failed_files: u64,
     pub failed_bytes: u64,
+    /// Files counted in `copied_files` that were left alone (already there, or deleted meanwhile).
+    pub skipped_files: u64,
     /// Bytes of files left alone because they already existed (Skip / Keep newest).
     pub skipped_bytes: u64,
     pub done_bytes: u64,
@@ -303,6 +332,7 @@ impl Default for Progress {
             copied_bytes: 0,
             failed_files: 0,
             failed_bytes: 0,
+            skipped_files: 0,
             skipped_bytes: 0,
             done_bytes: 0,
             current: String::new(),
@@ -405,6 +435,9 @@ struct FileJob {
     dst: PathBuf,
     size: u64,
     label_idx: usize,
+    /// No later job copies the same source (one user restored to two accounts reads each file
+    /// twice), so "Remove source files" may remove it after this one.
+    last_use: bool,
 }
 
 pub fn start(spec: JobSpec, repaint: impl Fn() + Send + 'static) -> JobHandle {
@@ -464,18 +497,35 @@ fn is_excluded_file(name: &str, spec: &JobSpec) -> bool {
 }
 
 /// List the files of a folder (no links or junctions, so profile loops are avoided).
-fn walk(dir: &Path, rel: &Path, spec: &JobSpec, browser: bool, patterns: &Option<Vec<String>>, out: &mut Vec<(PathBuf, PathBuf, u64)>, cancel: &AtomicBool) {
-    walk_depth(dir, rel, spec, browser, patterns, false, out, cancel)
+/// Returns the folders that couldn't be read, relative to `dir`.
+fn walk(dir: &Path, rel: &Path, spec: &JobSpec, browser: bool, patterns: &Option<Vec<String>>, out: &mut Vec<(PathBuf, PathBuf, u64)>, cancel: &AtomicBool) -> Vec<PathBuf> {
+    let mut unreadable = Vec::new();
+    walk_depth(dir, rel, spec, browser, patterns, false, out, &mut unreadable, cancel);
+    unreadable
 }
 
 #[allow(clippy::too_many_arguments)]
-fn walk_depth(dir: &Path, rel: &Path, spec: &JobSpec, browser: bool, patterns: &Option<Vec<String>>, flat: bool, out: &mut Vec<(PathBuf, PathBuf, u64)>, cancel: &AtomicBool) {
+fn walk_depth(dir: &Path, rel: &Path, spec: &JobSpec, browser: bool, patterns: &Option<Vec<String>>, flat: bool, out: &mut Vec<(PathBuf, PathBuf, u64)>, unreadable: &mut Vec<PathBuf>, cancel: &AtomicBool) {
     // The folder being copied is never left out by the folder exclusions themselves (only what's in it).
     if cancel.load(Ordering::Relaxed) || (!rel.as_os_str().is_empty() && is_excluded_dir(dir, spec, browser)) || (rel.as_os_str().is_empty() && is_excluded_root(dir, spec)) {
         return;
     }
-    let Ok(rd) = fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            // Deleted since its parent was listed: nothing was missed.
+            if e.kind() != std::io::ErrorKind::NotFound {
+                unreadable.push(rel.to_path_buf());
+            }
+            return;
+        }
+    };
+    for e in rd {
+        let Ok(e) = e else {
+            // The listing broke off (a failing disk, a dropped share): the rest of it is missing.
+            unreadable.push(rel.to_path_buf());
+            break;
+        };
         let Ok(ft) = e.file_type() else { continue };
         if ft.is_symlink() {
             continue;
@@ -484,7 +534,7 @@ fn walk_depth(dir: &Path, rel: &Path, spec: &JobSpec, browser: bool, patterns: &
         let name_s = name.to_string_lossy();
         if ft.is_dir() {
             if !flat {
-                walk_depth(&e.path(), &rel.join(&name), spec, browser, patterns, false, out, cancel);
+                walk_depth(&e.path(), &rel.join(&name), spec, browser, patterns, false, out, unreadable, cancel);
             }
         } else if ft.is_file() {
             if is_excluded_file(&name_s, spec) {
@@ -521,6 +571,7 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
             spec.exclude_dirs.push(root);
         }
     }
+    let earlier = spec.backup_location.as_deref().map(|l| earlier_backups(l, &spec.tasks)).unwrap_or_default();
     let mut staging_dirs: Vec<PathBuf> = Vec::new();
     let starting = match spec.mode {
         Mode::Backup => "Starting backup",
@@ -532,12 +583,19 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
         system::write_event("INFORMATION", 1, &format!("SafeHarbor: {} started on {}", spec.mode.log_prefix().to_lowercase(), system::computer_name()));
     }
 
+    for dir in earlier {
+        ctx.log(Level::Info, format!("Leaving out the backup already in \"{}\"", dir.display()));
+        spec.exclude_dirs.push(dir);
+    }
+
     // 1. Listing files to copy.
     ctx.log(Level::Info, "Listing files to copy");
     let mut jobs: Vec<FileJob> = Vec::new();
     let mut reports: Vec<(usize, Report, PathBuf)> = Vec::new();
     let mut offline_lists: Vec<(usize, PathBuf, Vec<PathBuf>, PathBuf)> = Vec::new();
     let mut purge_roots: Vec<(PathBuf, usize)> = Vec::new();
+    // Where unreadable source folders go: what an earlier backup saved there must survive a purge.
+    let mut keep_in_purge: Vec<PathBuf> = Vec::new();
     let mut dir_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
     for (ti, task) in spec.tasks.iter().enumerate() {
         if ctx.cancelled() {
@@ -555,15 +613,23 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
                     continue;
                 }
                 let mut files = Vec::new();
-                walk_depth(path, Path::new(""), &spec, *browser, patterns, *flat, &mut files, &ctx.cancel);
+                let mut unreadable = Vec::new();
+                walk_depth(path, Path::new(""), &spec, *browser, patterns, *flat, &mut files, &mut unreadable, &ctx.cancel);
+                for rel in unreadable.iter().take(MAX_UNREADABLE_LOGGED) {
+                    ctx.log(Level::Warning, format!("{}: Could not read the folder \"{}\", its files are not copied", task.label, path.join(rel).display()));
+                }
+                if unreadable.len() > MAX_UNREADABLE_LOGGED {
+                    ctx.log(Level::Warning, format!("{}: {} more folders could not be read", task.label, unreadable.len() - MAX_UNREADABLE_LOGGED));
+                }
+                keep_in_purge.extend(unreadable.iter().map(|rel| task.target.join(rel)));
                 for (src, rel, size) in files {
-                    jobs.push(FileJob { src, dst: task.target.join(&rel), size, label_idx: ti });
+                    jobs.push(FileJob { src, dst: task.target.join(&rel), size, label_idx: ti, last_use: true });
                 }
                 purge_roots.push((task.target.clone(), ti));
                 dir_pairs.push((path.clone(), task.target.clone()));
             }
             Source::File(path) => match fs::metadata(path) {
-                Ok(m) if m.is_file() => jobs.push(FileJob { src: path.clone(), dst: task.target.clone(), size: m.len(), label_idx: ti }),
+                Ok(m) if m.is_file() => jobs.push(FileJob { src: path.clone(), dst: task.target.clone(), size: m.len(), label_idx: ti, last_use: true }),
                 _ => ctx.log(Level::Warning, format!("{}: Not found \"{}\"", task.label, path.display())),
             },
             Source::Report(r) => reports.push((ti, *r, task.target.clone())),
@@ -578,7 +644,7 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
                             ctx.log(Level::Warning, format!("{}: nothing to save", task.label));
                         }
                         for (src, rel, size) in files {
-                            jobs.push(FileJob { src, dst: task.target.join(&rel), size, label_idx: ti });
+                            jobs.push(FileJob { src, dst: task.target.join(&rel), size, label_idx: ti, last_use: true });
                         }
                         dir_pairs.push((staging.clone(), task.target.clone()));
                         staging_dirs.push(staging);
@@ -586,6 +652,12 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
                     Err(e) => ctx.log(Level::Error, format!("{}: {}", task.label, e)),
                 }
             }
+        }
+    }
+    if spec.remove_source {
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        for job in jobs.iter_mut().rev() {
+            job.last_use = seen.insert(job.src.clone());
         }
     }
     let total_bytes: u64 = jobs.iter().map(|j| j.size).sum();
@@ -602,8 +674,9 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
         if let Some(first) = jobs.first() {
             if let Some(free) = system::free_space(&first.dst) {
                 ctx.log(Level::Info, format!("Free: {}", system::human_size(free)));
-                if free < total_bytes {
-                    ctx.log(Level::Error, format!("Not enough free space on target drive ({} needed, {} free)", system::human_size(total_bytes), system::human_size(free)));
+                let needed = space_needed(&jobs, spec.on_exists);
+                if free < needed {
+                    ctx.log(Level::Error, format!("Not enough free space on target drive ({} needed, {} free)", system::human_size(needed), system::human_size(free)));
                     if let Answer::Cancel = ctx.ask(Prompt::DriveLost {
                         message: "Not enough free space on target drive. Continue anyway?".into(),
                     }) {
@@ -622,7 +695,7 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
             let no_excl = JobSpec { exclude_dirs: vec![], exclude_files: vec![], ..spec.clone() };
             walk(root, Path::new(""), &no_excl, false, &None, &mut existing, &ctx.cancel);
             for (path, _, _) in existing {
-                if !wanted.contains(&path.to_string_lossy().to_lowercase()) {
+                if !wanted.contains(&path.to_string_lossy().to_lowercase()) && !keep_in_purge.iter().any(|k| path.starts_with(k)) {
                     match fs::remove_file(&path) {
                         Ok(_) => ctx.log(Level::Info, format!("{}: Deleting file \"{}\"", spec.tasks[*ti].label, path.display())),
                         Err(e) => ctx.log(Level::Warning, format!("Could not remove existing file \"{}\" ({})", path.display(), e)),
@@ -800,7 +873,7 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
         ctx.log(Level::Title, finished);
         let (copied, failed) = {
             let p = ctx.p.lock().unwrap();
-            (p.copied_files, p.failed_files)
+            (p.copied_files - p.skipped_files, p.failed_files)
         };
         if failed == 0 && copied > 0 {
             ctx.log(Level::Ok, format!("All {} copied files were checked and match the originals", copied));
@@ -853,22 +926,34 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
             }
         }
     }
+    // Before the job is marked done: a silent run ends the program as soon as it sees that.
+    if !cancelled {
+        match spec.after {
+            AfterJob::Nothing | AfterJob::Quit => {}
+            AfterJob::Sound => system::play_sound(),
+            AfterJob::Shutdown => system::shutdown(),
+        }
+    }
     {
         let mut p = ctx.p.lock().unwrap();
+        p.quit_requested = !cancelled && spec.after == AfterJob::Quit;
         p.log_file = log_path;
         p.phase = if cancelled { Phase::Cancelled } else { Phase::Done };
         p.current.clear();
     }
     (ctx.repaint)();
-    if !cancelled {
-        match spec.after {
-            AfterJob::Nothing => {}
-            AfterJob::Sound => system::play_sound(),
-            AfterJob::Shutdown => system::shutdown(),
-            AfterJob::Quit => ctx.p.lock().unwrap().quit_requested = true,
-        }
-    }
-    (ctx.repaint)();
+}
+
+/// Extra room the copy takes: files that replace (or keep) one already there need less than their
+/// full size, so running the same backup again doesn't look like it needs the space twice.
+fn space_needed(jobs: &[FileJob], on_exists: OnExists) -> u64 {
+    jobs.iter()
+        .map(|j| match (on_exists, fs::metadata(&j.dst)) {
+            (OnExists::Skip, Ok(_)) => 0,
+            (OnExists::Overwrite | OnExists::KeepNewest, Ok(m)) => j.size.saturating_sub(m.len()),
+            _ => j.size,
+        })
+        .sum()
 }
 
 fn describe(path: &Path) -> String {
@@ -976,10 +1061,10 @@ fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists)
         }
     }
 
-    let moving = spec.remove_source && spec.mode != Mode::Backup;
-    // Same drive and moving: a rename is enough.
+    // The original stays until every account that gets this file has its copy.
+    let moving = spec.remove_source && spec.mode != Mode::Backup && job.last_use && !ctx.p.lock().unwrap().failed.iter().any(|f| f.1 == job.src);
+    // Same drive and moving: a rename is enough (it replaces a file already there).
     if moving && same_drive(&job.src, &dst) {
-        let _ = fs::remove_file(&dst);
         if fs::rename(&job.src, &dst).is_ok() {
             done(ctx, job.size);
             return;
@@ -1006,7 +1091,6 @@ fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists)
         ok = try_copy(spec, ctx, &from, &dst, job.size);
     }
     if ctx.cancelled() && !ok {
-        let _ = fs::remove_file(&dst);
         return;
     }
     // Verify: the copy must match the original (its size, or every byte when asked), or it gets one more try.
@@ -1068,6 +1152,7 @@ fn vanished(ctx: &mut Ctx, job: &FileJob, label: &str) {
     ctx.log(Level::Info, format!("{}: Skipped \"{}\" (deleted while the copy was running)", label, job.src.display()));
     let mut p = ctx.p.lock().unwrap();
     p.copied_files += 1;
+    p.skipped_files += 1;
     p.skipped_bytes += job.size;
     p.done_bytes = p.finished_bytes();
 }
@@ -1076,6 +1161,7 @@ fn skip(ctx: &mut Ctx, job: &FileJob, label: &str) {
     ctx.log(Level::Info, format!("{}: Skipping file \"{}\"", label, job.dst.display()));
     let mut p = ctx.p.lock().unwrap();
     p.copied_files += 1;
+    p.skipped_files += 1;
     p.skipped_bytes += job.size;
     p.done_bytes = p.finished_bytes();
 }
@@ -1091,6 +1177,7 @@ pub fn retry_spec(previous: &JobSpec, failed: &[(String, PathBuf, PathBuf)]) -> 
         check_size: false,
         after: AfterJob::Nothing,
         backup_root: None,
+        backup_location: None,
         index: None,
         set_wallpaper: None,
         apply_after: vec![],
@@ -1197,8 +1284,34 @@ fn same_drive(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// A name beside the target to write a copy under until it's complete, so a copy that fails or is
+/// cancelled never leaves half a file or costs the good copy that was already there. Short, because
+/// the target's own name can already be as long as Windows allows.
+fn part_path(ctx: &mut Ctx, dst: &Path) -> PathBuf {
+    ctx.part_counter += 1;
+    dst.with_file_name(format!("~safeharbor-{}-{}.part", std::process::id(), ctx.part_counter))
+}
+
 /// One copy attempt. Returns true when the target exists afterwards.
 fn try_copy(spec: &JobSpec, ctx: &mut Ctx, src: &Path, dst: &Path, size: u64) -> bool {
+    if copy_once(spec, ctx, src, dst, size) {
+        return true;
+    }
+    // No room for the new copy beside the old one: make room when that's enough.
+    let full = ctx.last_os_error.map(|c| std::io::Error::from_raw_os_error(c).kind() == std::io::ErrorKind::StorageFull).unwrap_or(false);
+    if !full || ctx.cancelled() {
+        return false;
+    }
+    let old = fs::metadata(dst).map(|m| m.len()).unwrap_or(0);
+    let free = system::free_space(dst).unwrap_or(0);
+    if old == 0 || free.saturating_add(old) < size {
+        return false;
+    }
+    ctx.log(Level::Info, format!("The drive is nearly full: removing the older copy \"{}\" to make room", dst.display()));
+    fs::remove_file(dst).is_ok() && copy_once(spec, ctx, src, dst, size)
+}
+
+fn copy_once(spec: &JobSpec, ctx: &mut Ctx, src: &Path, dst: &Path, size: u64) -> bool {
     ctx.last_error = None;
     ctx.last_os_error = None;
     ctx.timed_out = false;
@@ -1214,58 +1327,33 @@ fn note_error(ctx: &mut Ctx, e: &std::io::Error) {
 }
 
 fn try_copy_direct(ctx: &mut Ctx, src: &Path, dst: &Path, size: u64) -> bool {
-    if size <= PROGRESS_COPY_THRESHOLD {
-        return match fs::copy(src, dst) {
-            Ok(_) => dst.exists(),
-            Err(e) => {
-                note_error(ctx, &e);
-                false
+    let part = part_path(ctx, dst);
+    let copied = if size <= PROGRESS_COPY_THRESHOLD {
+        fs::copy(src, &part).map(|_| {
+            if let Ok(meta) = fs::metadata(src) {
+                keep_hidden(&part, &meta);
             }
-        };
-    }
-    let result = (|| -> std::io::Result<bool> {
-        let mut input = fs::File::open(src)?;
-        let meta = input.metadata()?;
-        let mut output = fs::File::create(dst)?;
-        let mut buf = vec![0u8; CHUNK];
-        let mut written: u64 = 0;
-        loop {
-            if ctx.cancelled() {
-                return Ok(false);
-            }
-            let n = input.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            output.write_all(&buf[..n])?;
-            written += n as u64;
+            true
+        })
+    } else {
+        let (p, cancel) = (ctx.p.clone(), ctx.cancel.clone());
+        copy_stream(src, &part, &cancel, |written| {
             {
-                let mut p = ctx.p.lock().unwrap();
+                let mut p = p.lock().unwrap();
                 p.done_bytes = p.finished_bytes() + written;
             }
             (ctx.repaint)();
-        }
-        output.flush()?;
-        drop(output);
-        if let Ok(m) = meta.modified() {
-            let _ = filetime::set_file_mtime(dst, filetime::FileTime::from_system_time(m));
-        }
-        if meta.permissions().readonly() {
-            let mut perm = fs::metadata(dst)?.permissions();
-            perm.set_readonly(true);
-            let _ = fs::set_permissions(dst, perm);
-        }
-        Ok(true)
-    })();
-    match result {
+        })
+    };
+    match copied.and_then(|done| if done { fs::rename(&part, dst).map(|_| true) } else { Ok(false) }) {
         Ok(true) => dst.exists(),
         Ok(false) => {
-            let _ = fs::remove_file(dst);
+            let _ = fs::remove_file(&part);
             false
         }
         Err(e) => {
             note_error(ctx, &e);
-            let _ = fs::remove_file(dst);
+            let _ = fs::remove_file(&part);
             false
         }
     }
@@ -1276,16 +1364,14 @@ fn try_copy_direct(ctx: &mut Ctx, src: &Path, dst: &Path, size: u64) -> bool {
 /// and only takes the real name once complete, so a copy that's given up never leaves half a file
 /// (or touches a later copy of the same file).
 fn try_copy_watched(ctx: &mut Ctx, src: &Path, dst: &Path, timeout: u64) -> bool {
-    ctx.part_counter += 1;
-    let file_name = dst.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-    let part = dst.with_file_name(format!("{}.safeharbor-part{}", file_name, ctx.part_counter));
+    let part = part_path(ctx, dst);
     let written = Arc::new(AtomicU64::new(0));
     let abort = Arc::new(AtomicBool::new(false));
     let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<bool>>();
     {
         let (src, dst, part, written, abort) = (src.to_path_buf(), dst.to_path_buf(), part.clone(), written.clone(), abort.clone());
         std::thread::spawn(move || {
-            let result = copy_stream(&src, &part, &written, &abort).and_then(|done| {
+            let result = copy_stream(&src, &part, &abort, |n| written.store(n, Ordering::Relaxed)).and_then(|done| {
                 if !done || abort.load(Ordering::Relaxed) {
                     let _ = fs::remove_file(&part);
                     return Ok(false);
@@ -1312,6 +1398,8 @@ fn try_copy_watched(ctx: &mut Ctx, src: &Path, dst: &Path, timeout: u64) -> bool
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if ctx.cancelled() {
                     abort.store(true, Ordering::Relaxed);
+                    // Let it tidy up its temporary file (not for long: it may be stuck).
+                    let _ = rx.recv_timeout(Duration::from_secs(2));
                     return false;
                 }
                 let now = written.load(Ordering::Relaxed);
@@ -1334,12 +1422,45 @@ fn try_copy_watched(ctx: &mut Ctx, src: &Path, dst: &Path, timeout: u64) -> bool
     }
 }
 
-/// Copy `src` to `dst` in chunks, counting the bytes written. Ok(false) when aborted.
-fn copy_stream(src: &Path, dst: &Path, written: &AtomicU64, abort: &AtomicBool) -> std::io::Result<bool> {
+/// Create a file to copy into, hidden and system like the original (Windows).
+fn create_like(dst: &Path, original: &fs::Metadata) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
+        options.attributes(original.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE));
+    }
+    #[cfg(not(windows))]
+    let _ = original;
+    options.open(dst)
+}
+
+/// Make sure a finished copy is hidden / system when its original is (Windows).
+fn keep_hidden(dst: &Path, original: &fs::Metadata) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+        use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
+        let wanted = original.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+        let now = fs::metadata(dst).map(|m| m.file_attributes()).unwrap_or(wanted);
+        if now & wanted != wanted {
+            let path: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            unsafe { SetFileAttributesW(path.as_ptr(), now | wanted) };
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (dst, original);
+}
+
+/// Copy `src` to `dst` in chunks, reporting the bytes written so far. Ok(false) when aborted.
+fn copy_stream(src: &Path, dst: &Path, abort: &AtomicBool, progress: impl Fn(u64)) -> std::io::Result<bool> {
     let mut input = fs::File::open(src)?;
     let meta = input.metadata()?;
-    let mut output = fs::File::create(dst)?;
+    let mut output = create_like(dst, &meta)?;
     let mut buf = vec![0u8; CHUNK];
+    let mut written = 0u64;
     loop {
         if abort.load(Ordering::Relaxed) {
             return Ok(false);
@@ -1349,13 +1470,15 @@ fn copy_stream(src: &Path, dst: &Path, written: &AtomicU64, abort: &AtomicBool) 
             break;
         }
         output.write_all(&buf[..n])?;
-        written.fetch_add(n as u64, Ordering::Relaxed);
+        written += n as u64;
+        progress(written);
     }
     output.flush()?;
     drop(output);
     if let Ok(m) = meta.modified() {
         let _ = filetime::set_file_mtime(dst, filetime::FileTime::from_system_time(m));
     }
+    keep_hidden(dst, &meta);
     if meta.permissions().readonly() {
         let mut perm = fs::metadata(dst)?.permissions();
         perm.set_readonly(true);
@@ -1564,6 +1687,7 @@ mod tests {
             remove_source: false,
             after: AfterJob::Nothing,
             backup_root: None,
+            backup_location: None,
             index: None,
             set_wallpaper: None,
             apply_after: vec![],
@@ -1620,6 +1744,7 @@ mod tests {
             remove_source: false,
             after: AfterJob::Nothing,
             backup_root: None,
+            backup_location: None,
             index: None,
             set_wallpaper: None,
             apply_after: vec![],
@@ -1689,7 +1814,7 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
         let mut ctx = test_ctx();
         let spec = spec_for(Mode::Backup, &base, &base.join("out"));
-        let job = FileJob { src: base.join("gone.tmp"), dst: base.join("out").join("gone.tmp"), size: 5000, label_idx: 0 };
+        let job = FileJob { src: base.join("gone.tmp"), dst: base.join("out").join("gone.tmp"), size: 5000, label_idx: 0, last_use: true };
         let mut policy = OnExists::Overwrite;
         copy_one(&spec, &mut ctx, &job, &mut policy);
         let p = ctx.p.lock().unwrap().clone();
@@ -1743,7 +1868,7 @@ mod tests {
         let mut spec = spec_for(Mode::Backup, &base, &base);
 
         let mut flat = Vec::new();
-        walk_depth(&base, Path::new(""), &spec, false, &None, true, &mut flat, &cancel);
+        walk_depth(&base, Path::new(""), &spec, false, &None, true, &mut flat, &mut Vec::new(), &cancel);
         assert_eq!(rel_names(&flat), vec!["top.txt"]);
 
         spec.exclude_dir_names = vec!["node_*".into()];
@@ -1795,7 +1920,7 @@ mod tests {
         assert_eq!(p.failed_files, 0);
         assert_eq!(fs::read(base.join("dst").join("big.bin")).unwrap().len(), 3_000_000);
         assert_eq!(fs::read_to_string(base.join("dst").join("small.txt")).unwrap(), "hi");
-        let leftovers = fs::read_dir(base.join("dst")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("safeharbor-part")).count();
+        let leftovers = fs::read_dir(base.join("dst")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("~safeharbor-")).count();
         assert_eq!(leftovers, 0);
         let _ = fs::remove_dir_all(&base);
     }
@@ -1839,6 +1964,134 @@ mod tests {
         assert_eq!(p.skipped_bytes, 4000);
         assert!((p.fraction() - 1.0).abs() < f32::EPSILON);
         assert_eq!(fs::metadata(dst.join("a.bin")).unwrap().len(), 10);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!("sh_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    /// Cancelling (or failing) while a file is being replaced leaves the copy that was there.
+    #[test]
+    fn an_unfinished_copy_keeps_the_older_one() {
+        let base = temp("keepold");
+        let (src, dst) = (base.join("new.bin"), base.join("old.bin"));
+        fs::write(&src, vec![1u8; 3_000_000]).unwrap();
+        for timeout in [0, 30] {
+            fs::write(&dst, "the good copy").unwrap();
+            let mut spec = spec_for(Mode::Backup, &base, &base);
+            spec.copy_timeout = timeout;
+            let mut ctx = test_ctx();
+            ctx.cancel.store(true, Ordering::Relaxed);
+            let job = FileJob { src: src.clone(), dst: dst.clone(), size: 3_000_000, label_idx: 0, last_use: true };
+            copy_one(&spec, &mut ctx, &job, &mut OnExists::Overwrite);
+            // The watched copy may have finished before it saw the cancel; it's never half a file.
+            let now = fs::read(&dst).unwrap();
+            assert!(now == b"the good copy" || (timeout > 0 && now.len() == 3_000_000));
+            assert_eq!(fs::read_dir(&base).unwrap().count(), 2);
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Backups from earlier days, kept inside a folder being backed up, aren't copied again.
+    #[test]
+    fn earlier_backups_are_left_out() {
+        let docs = temp("earlier");
+        let old = docs.join("Backups").join("2026-01-01").join("PC");
+        let new = docs.join("Backups").join("2026-01-02").join("PC");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join(INDEX_FILE), "{}").unwrap();
+        fs::write(old.join("big.bin"), "old backup").unwrap();
+        fs::write(docs.join("letter.txt"), "hi").unwrap();
+        for location in [docs.join("Backups"), docs.clone()] {
+            let mut spec = spec_for(Mode::Backup, &docs, &new.join("Documents"));
+            spec.backup_root = Some(new.clone());
+            spec.backup_location = Some(location);
+            assert_eq!(run_to_end(spec).total_files, 1);
+        }
+        assert!(new.join("Documents").join("letter.txt").exists());
+        let _ = fs::remove_dir_all(&docs);
+    }
+
+    /// One user moved to two accounts: both get the file, then the original is removed.
+    #[test]
+    fn moving_to_two_accounts_fills_both() {
+        let base = temp("two");
+        let src = base.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), "hello").unwrap();
+        let mut spec = spec_for(Mode::Transfer, &src, &base.join("one"));
+        let mut second = spec.tasks[0].clone();
+        second.target = base.join("two");
+        spec.tasks.push(second);
+        spec.remove_source = true;
+        run_to_end(spec);
+        assert!(base.join("one").join("a.txt").exists());
+        assert!(base.join("two").join("a.txt").exists());
+        assert!(!src.join("a.txt").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn replacing_files_needs_only_the_difference() {
+        let base = temp("space");
+        fs::write(base.join("there"), vec![0u8; 900]).unwrap();
+        let job = |name: &str| FileJob { src: base.join("x"), dst: base.join(name), size: 1000, label_idx: 0, last_use: true };
+        let jobs = [job("there"), job("missing")];
+        assert_eq!(space_needed(&jobs, OnExists::Overwrite), 1100);
+        assert_eq!(space_needed(&jobs, OnExists::Skip), 1000);
+        assert_eq!(space_needed(&jobs, OnExists::KeepBoth), 2000);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A folder that can't be read is reported, and a purge keeps what was saved from it before.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_folders_are_reported_and_not_purged() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = temp("denied");
+        let (src, dst) = (base.join("s"), base.join("d"));
+        let locked = src.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::create_dir_all(dst.join("locked")).unwrap();
+        fs::write(dst.join("locked").join("saved.txt"), "from last time").unwrap();
+        fs::write(dst.join("stale.txt"), "gone from the source").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // The administrator (root) can read it anyway: nothing to test then.
+        if fs::read_dir(&locked).is_err() {
+            let mut spec = spec_for(Mode::Backup, &src, &dst);
+            spec.purge = true;
+            let p = run_to_end(spec);
+            assert!(p.log.iter().any(|l| l.level == Level::Warning && l.text.contains("Could not read the folder")));
+            assert!(dst.join("locked").join("saved.txt").exists());
+            assert!(!dst.join("stale.txt").exists());
+        }
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Hidden system files (desktop.ini) can be backed up over an earlier copy and stay hidden.
+    #[cfg(windows)]
+    #[test]
+    fn hidden_files_are_replaced_and_stay_hidden() {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        let base = temp("hidden");
+        let (src, dst) = (base.join("s"), base.join("d"));
+        fs::create_dir_all(&src).unwrap();
+        for (name, size) in [("small.ini", 100usize), ("large.ini", 5000)] {
+            let mut f = fs::OpenOptions::new().write(true).create(true).attributes(0x6).open(src.join(name)).unwrap();
+            f.write_all(&vec![1u8; size]).unwrap();
+        }
+        for _ in 0..2 {
+            assert_eq!(run_to_end(spec_for(Mode::Backup, &src, &dst)).failed_files, 0);
+        }
+        for name in ["small.ini", "large.ini"] {
+            let attributes = |dir: &Path| fs::metadata(dir.join(name)).unwrap().file_attributes() & 0x6;
+            assert_eq!(attributes(&dst), attributes(&src), "{name}");
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }
