@@ -19,8 +19,12 @@ pub fn product_key_report() -> String {
         if let Some(id) = reg_sz(nt, "ProductId") {
             out.push_str(&format!("Product ID: {id}\n"));
         }
-        let digital = reg_binary(nt, "DigitalProductId4").or_else(|| reg_binary(nt, "DigitalProductId"));
-        match digital.as_deref().and_then(decode_product_key) {
+        // DigitalProductId4 is the newer layout, with the key material further in.
+        let key = reg_binary(nt, "DigitalProductId4")
+            .and_then(|b| decode_key_at(&b, 0x328))
+            .filter(|k| !blank_key(k))
+            .or_else(|| reg_binary(nt, "DigitalProductId").and_then(|b| decode_product_key(&b)).filter(|k| !blank_key(k)));
+        match key {
             Some(key) => out.push_str(&format!("Windows product key: {key}\n")),
             None => out.push_str("Windows product key: (not a typed key - this PC uses a digital licence tied to the hardware or a Microsoft account)\n"),
         }
@@ -31,6 +35,12 @@ pub fn product_key_report() -> String {
     {
         String::from("Product-key export is only available on Windows.\n")
     }
+}
+
+/// An empty key field decodes to all "B".
+#[cfg(any(windows, test))]
+fn blank_key(key: &str) -> bool {
+    key.chars().all(|c| c == 'B' || c == '-')
 }
 
 /// Classic Base-24 decode of a `DigitalProductId` blob (bytes 52..67 hold the key material),
@@ -259,7 +269,7 @@ fn decrypt_password(blob: &[u8], key: &[u8; 32]) -> Option<String> {
 }
 
 fn csv_field(s: &str) -> String {
-    if s.contains([',', '"', '\n']) {
+    if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
         s.to_string()
@@ -355,7 +365,7 @@ Get-CimInstance OfficeSoftwareProtectionProduct -Filter "PartialProductKey IS NO
                     let blob = unhex(hex);
                     // Office 2010/2013 hold the key at 0x328; Office 2007 and older at 52.
                     if let Some(key) = decode_key_at(&blob, 0x328).or_else(|| decode_key_at(&blob, 52)) {
-                        if key.chars().all(|c| c == 'B' || c == '-') {
+                        if blank_key(&key) {
                             continue;
                         }
                         out.push_str(&format!("{name}\r\n  Product key: {key}\r\n\r\n"));
@@ -835,6 +845,7 @@ mod tests {
         let blob = vec![0u8; 80];
         let key = decode_product_key(&blob).unwrap();
         assert_eq!(key, "BBBBB-BBBBB-BBBBB-BBBBB-BBBBB");
+        assert!(super::blank_key(&key));
     }
 
     /// Windows 8+ keys: one "N" is inserted and the length stays 25 characters.

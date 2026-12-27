@@ -293,7 +293,7 @@ impl App {
 
     /// Backup folder: location + optional subfolder pattern (#DATE# = yyyy-mm-dd, #COMPUTERNAME#).
     pub fn backup_root(&self) -> PathBuf {
-        let mut root = PathBuf::from(self.backup_location.trim());
+        let mut root = folder_path(&self.backup_location);
         if self.use_subfolder {
             let date = chrono::Local::now().format("%Y-%m-%d").to_string();
             let sub = self.subfolder_pattern.replace("#DATE#", &date).replace("#COMPUTERNAME#", &system::computer_name());
@@ -389,6 +389,10 @@ impl App {
             }
         }
         let text = self.path_text(user, item);
+        // Half-typed paths don't exist: keep the box open until the person is done with it.
+        if self.editing_path.as_ref().is_some_and(|(u, id)| u == user && *id == item.id) {
+            return true;
+        }
         items::split_patterns(&text).iter().any(|p| Path::new(p).exists())
     }
 
@@ -409,9 +413,12 @@ impl App {
 
     pub fn init_checks(&mut self) {
         self.paths.clear();
+        self.editing_path = None;
         let users = self.source_users();
         for item in CATALOG.iter() {
-            let found = if item.scope == Scope::User { users.iter().any(|u| self.item_found(u, item)) } else { self.item_found("", item) };
+            // Every user is looked at, not just up to the first one that has the item: this also
+            // fills in each user's paths, which is what gets copied.
+            let found = if item.scope == Scope::User { users.iter().filter(|u| self.item_found(u, item)).count() > 0 } else { self.item_found("", item) };
             // Everything that's found is ticked, except the opt-in items (see is_opt_in).
             self.checked.insert(item.id, found && !is_opt_in(item));
         }
@@ -859,7 +866,7 @@ impl App {
                                         if self.restore_to_original {
                                             PathBuf::from(items::resolve(&entry.template, &profile, &self.system_drive))
                                         } else {
-                                            PathBuf::from(self.restore_location.trim()).join(t).join(&entry.item).join(&leaf)
+                                            folder_path(&self.restore_location).join(t).join(&entry.item).join(&leaf)
                                         }
                                     })
                                     .collect();
@@ -867,7 +874,7 @@ impl App {
                             }
                             None => {
                                 let t = if !self.restore_to_original {
-                                    PathBuf::from(self.restore_location.trim()).join(&entry.stored)
+                                    folder_path(&self.restore_location).join(&entry.stored)
                                 } else if entry.template == "{D}" {
                                     // A search of the whole drive was stored relative to the drive root.
                                     PathBuf::from(&self.system_drive)
@@ -913,6 +920,8 @@ impl App {
                             } else {
                                 match item.paths.iter().find(|t| items::resolve(t, &src_profile, &self.source_drive).eq_ignore_ascii_case(&src)) {
                                     Some(t) => PathBuf::from(items::resolve(t, &dst_profile, &self.system_drive)),
+                                    // A file picked by hand goes where the program looks for it.
+                                    None if item.kind == Kind::File => PathBuf::from(items::resolve(item.paths[0], &dst_profile, &self.system_drive)),
                                     None => PathBuf::from(&dst_profile).join(item.id),
                                 }
                             };
@@ -984,6 +993,7 @@ impl App {
             remove_source: self.remove_source && self.mode != Mode::Backup,
             after: self.after,
             backup_root: if self.mode == Mode::Backup { Some(backup_root) } else { None },
+            backup_location: if self.mode == Mode::Backup { Some(folder_path(&self.backup_location)) } else { None },
             index,
             set_wallpaper,
             apply_after,
@@ -1124,6 +1134,16 @@ fn make_source(item: &ItemDef, path: &str) -> Source {
     }
 }
 
+/// A folder as typed. "D:" means the drive itself ("D:\"): without the backslash, Windows takes
+/// what follows as relative to that drive's current folder.
+fn folder_path(text: &str) -> PathBuf {
+    let t = text.trim();
+    if t.len() == 2 && t.ends_with(':') {
+        return PathBuf::from(format!("{t}\\"));
+    }
+    PathBuf::from(t)
+}
+
 /// "C:\Data\x" -> "C\Data\x" ; "\\server\share\x" -> "server\share\x" (layout inside a backup).
 pub fn drive_less(path: &str) -> PathBuf {
     let s = path.trim_start_matches("\\\\");
@@ -1135,4 +1155,37 @@ pub fn strip_drive(path: &str) -> PathBuf {
     let p = Path::new(path);
     let rest: PathBuf = p.components().skip_while(|c| matches!(c, std::path::Component::Prefix(_) | std::path::Component::RootDir)).collect();
     rest
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_drive_letters_mean_the_whole_drive() {
+        assert_eq!(folder_path(" D: "), PathBuf::from("D:\\"));
+        assert_eq!(folder_path("D:\\Backups"), PathBuf::from("D:\\Backups"));
+    }
+
+    /// Every ticked user's folders are backed up, not only those of the first user.
+    #[cfg(windows)]
+    #[test]
+    fn every_selected_user_is_backed_up() {
+        let base = std::env::temp_dir().join(format!("sh_users_{}", std::process::id()));
+        for user in ["Ann", "Bob"] {
+            std::fs::create_dir_all(base.join("Users").join(user).join("Desktop")).unwrap();
+        }
+        let mut app = App::base(None);
+        app.source_drive = format!("{}\\", base.display());
+        app.refresh_profiles();
+        app.user_checked = vec![true, true];
+        app.backup_location = base.join("out").display().to_string();
+        app.init_checks();
+        let spec = app.build_spec();
+        for user in ["Ann", "Bob"] {
+            let label = format!("{user} - Windows desktop");
+            assert!(spec.tasks.iter().any(|t| t.label == label), "{user}'s desktop is missing");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

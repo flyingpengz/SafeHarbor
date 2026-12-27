@@ -109,6 +109,13 @@ fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(60)).build()
 }
 
+/// For the program itself (about 20 MB): slow connections may take as long as they need, as long
+/// as data keeps coming.
+fn download_agent() -> ureq::Agent {
+    let wait = std::time::Duration::from_secs(60);
+    ureq::AgentBuilder::new().timeout_connect(wait).timeout_read(wait).build()
+}
+
 fn is_newer(latest: &str, current: &str) -> bool {
     match (semver::Version::parse(latest), semver::Version::parse(current)) {
         (Ok(l), Ok(c)) => l > c,
@@ -145,7 +152,7 @@ fn apply(update: &Available) -> Result<(), String> {
     use std::io::Read;
 
     let mut bytes = Vec::new();
-    agent()
+    download_agent()
         .get(&update.exe_url)
         .set("User-Agent", USER_AGENT)
         .call()
