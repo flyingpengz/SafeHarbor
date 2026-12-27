@@ -1,0 +1,86 @@
+name: Rescue disk test (temporary)
+on:
+  push:
+    branches: [claude/project-thread-ea5h45]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release
+      - run: cargo test
+      - shell: pwsh
+        run: |
+          $db = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          $o = & $db /dependents target\release\safeharbor.exe | Where-Object { $_ -match 'dll|delay' } | ForEach-Object { $_.Trim() }
+          echo "::notice title=imports::$($o -join ' ')"
+      - uses: actions/upload-artifact@v4
+        with: { name: exe, path: target/release/safeharbor.exe }
+  hirens:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: exe }
+      - name: Boot Hiren's with the build on a second disk
+        run: |
+          set -x
+          sudo apt-get update -q; sudo apt-get install -yq qemu-system-x86 qemu-utils wimtools xorriso mtools dosfstools netpbm imagemagick p7zip-full >/dev/null
+          sudo chmod 666 /dev/kvm || true
+          curl -fsSL -A 'Mozilla/5.0' -o hb.iso https://www.hirensbootcd.org/files/HBCD_PE_x64.iso || { echo "::error title=iso::download failed"; exit 1; }
+          curl -fsSL -o old.exe https://github.com/flyingpengz/safeharbor/releases/download/v0.4.0/safeharbor.exe
+          7z e -y hb.iso sources/boot.wim >/dev/null
+          wiminfo boot.wim | grep -E 'Index|Name|Build' | tr '\n' ' ' > info.txt; echo "::notice title=wim::$(cat info.txt)"
+          N=$(wiminfo boot.wim | awk '/Boot Index/{print $3}'); [ "$N" = 0 ] && N=1
+          for f in d3d12 d3d12core d3d10warp d3d11 dxgi opengl32 dwrite dwmapi uxtheme uiautomationcore; do wimdir boot.wim $N --path=/Windows/System32/$f.dll >/dev/null 2>&1 && echo -n "$f=yes " || echo -n "$f=NO "; done > dlls.txt
+          echo "::notice title=dlls::$(cat dlls.txt)"
+          cat > sh.cmd <<'X'
+          @echo off
+          wpeinit
+          for %%d in (C D E F G H I) do if exist %%d:\sh.tag set T=%%d:
+          start "" %T%\old.exe
+          ping -n 25 127.0.0.1 >nul
+          tasklist > %T%\out\old-tasks.txt
+          copy %TEMP%\SafeHarbor-error.txt %T%\out\old-error.txt
+          taskkill /f /im old.exe
+          for %%p in (welcome settings transfer launch) do %T%\new.exe --page %%p --screenshot %T%\out\%%p.png
+          %T%\new.exe --job %T%\job.json --silent
+          echo silent %ERRORLEVEL% > %T%\out\silent.txt
+          start "" %T%\new.exe
+          ping -n 15 127.0.0.1 >nul
+          tasklist > %T%\out\new-tasks.txt
+          echo done > %T%\out\done.txt
+          ping -n 10 127.0.0.1 >nul
+          wpeutil shutdown
+          X
+          sed -i 's/$/\r/' sh.cmd
+          printf '[LaunchApps]\r\n%%SYSTEMROOT%%\\System32\\cmd.exe, /c X:\\sh.cmd\r\n' > winpeshl.ini
+          wimupdate boot.wim $N --command="add sh.cmd /sh.cmd"
+          wimupdate boot.wim $N --command="add winpeshl.ini /Windows/System32/winpeshl.ini"
+          xorriso -indev hb.iso -outdev t.iso -boot_image any replay -map boot.wim /sources/boot.wim 2>&1 | tail -3
+          truncate -s 300M d.img; echo 'start=2048, type=c' | sfdisk -q d.img
+          mformat -F -i d.img@@1M ::
+          mk() { mmd -i d.img@@1M "$@"; }
+          mk ::/out ::/Backups ::/Users ::/Users/Sam ::/Users/Sam/Documents ::/Users/Alex ::/Users/Alex/Documents ::/Windows ::/Windows/System32 ::/Windows/System32/config
+          echo x > sh.tag; echo sam > sam.txt; echo alex > alex.txt
+          cp safeharbor.exe new.exe
+          echo '{"name":"t","source_drive":"","users":["Sam","Alex"],"items":["Documents"],"backup_location":"\\Backups","use_subfolder":false}' > job.json
+          mcopy -i d.img@@1M sh.tag old.exe new.exe job.json ::/
+          mcopy -i d.img@@1M sh.tag ::/Windows/System32/config/SOFTWARE
+          mcopy -i d.img@@1M sam.txt ::/Users/Sam/Documents/; mcopy -i d.img@@1M alex.txt ::/Users/Alex/Documents/
+          qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 6G -machine pc -vga std -display none -cdrom t.iso -drive file=d.img,format=raw,if=ide -boot d -monitor unix:mon,server,nowait &
+          Q=$!; mkdir -p shots
+          for i in $(seq 1 60); do sleep 10; kill -0 $Q 2>/dev/null || break; echo "sendkey ret" | { [ $i -lt 4 ] && nc -q1 -U mon >/dev/null || true; }; echo "screendump shots/$(printf %03d $i).ppm" | nc -q1 -U mon >/dev/null || true; done
+          kill $Q 2>/dev/null || true
+          mcopy -s -n -i d.img@@1M ::/out ./out || true; mcopy -s -n -i d.img@@1M ::/Backups ./Backups || true
+          mogrify -format png shots/*.ppm; rm -f shots/*.ppm
+          echo "::notice title=files::$(ls -s out | tr '\n' ' ') // $(find Backups -type f | tr '\n' ' ') // $(cat out/silent.txt)"
+          echo "::notice title=old-error::$(tr -d '\r' < out/old-error.txt | head -c 1500 | tr '\n' ' ')"
+          echo "::notice title=tasks::old: $(grep -i old.exe out/old-tasks.txt) new: $(grep -i new.exe out/new-tasks.txt)"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: results, path: "{shots,out,Backups}/**" }
