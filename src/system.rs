@@ -1186,7 +1186,9 @@ mod printer_tests {
         let dir = staging("printer-test").unwrap();
         save_printers(&dir).unwrap();
         println!("{}", std::fs::read_to_string(dir.join("printers.json")).unwrap());
-        ps("Remove-Printer -Name 'SH Tëst (1)'; Start-Sleep 2; Remove-PrinterPort -Name 'SH_Test'; Remove-PrinterDriver -Name 'Generic / Text Only'");
+        // Set-PrintConfiguration above can leave Windows refusing to delete the port until its print
+        // service restarts, with or without a backup.
+        ps("Remove-Printer -Name 'SH Tëst (1)'; Restart-Service Spooler -Force -WarningAction SilentlyContinue; Start-Sleep 3; Remove-PrinterPort -Name 'SH_Test'; Remove-PrinterDriver -Name 'Generic / Text Only'");
         assert_eq!(ps("@(Get-Printer | Where-Object Name -like 'SH*').Count"), "0");
         let msg = restore_printers(&dir).unwrap();
         println!("{msg}");
