@@ -1,0 +1,40 @@
+name: Printer test (temporary)
+on:
+  push:
+    branches: [claude/project-thread-uplnmc]
+jobs:
+  diagnose:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        save: [yes, no]
+    steps:
+      - uses: actions/checkout@v4
+      - shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Add-PrinterDriver -Name 'Generic / Text Only'
+          function Pid { (Get-CimInstance Win32_Service -Filter "Name='Spooler'").ProcessId }
+          foreach ($i in 1..8) {
+            Add-PrinterPort -Name SH_Test -PrinterHostAddress 192.0.2.10 -PortNumber 9101
+            Add-Printer -Name 'SH test' -DriverName 'Generic / Text Only' -PortName SH_Test
+            $a = Pid
+            if ('${{ matrix.save }}' -eq 'yes') {
+              $env:SH_DIR = "$env:TEMP\sh$i"; mkdir $env:SH_DIR | Out-Null
+              powershell -NoProfile -ExecutionPolicy Bypass -File src\printers_backup.ps1
+            }
+            $b = Pid
+            Remove-Printer -Name 'SH test'
+            foreach ($t in 1..10) {
+              $e = $null
+              $seen = [bool](Get-PrinterPort -Name SH_Test -ErrorAction SilentlyContinue)
+              Remove-PrinterPort -Name SH_Test -ErrorAction SilentlyContinue -ErrorVariable e
+              "round $i try $t port-seen=$seen error=[$($e | Select-Object -First 1)]"
+              if (-not $e) { break }
+              Start-Sleep 2
+            }
+            "round $i spooler $a / $b / $(Pid) $((Get-Service Spooler).Status)"
+          }
+          Get-WinEvent -FilterHashtable @{LogName='System','Application'; StartTime=(Get-Date).AddMinutes(-15)} -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'spool' } | Format-List TimeCreated,Id,Message
