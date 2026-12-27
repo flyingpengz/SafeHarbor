@@ -259,6 +259,10 @@ impl App {
             }
             if resp.lost_focus() {
                 self.editing_path = None;
+                // Nothing there: go back to the usual folder.
+                if !self.item_found(user, item) {
+                    self.paths.remove(&key);
+                }
             }
         } else {
             let text_w = browse.left() - path_rect.left() - 10.0;
