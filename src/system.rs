@@ -300,13 +300,22 @@ pub fn apply_restored(g: crate::items::Gen, dir: &Path) -> Result<String, String
         }
         Gen::Printers => {
             let file = dir.join("printers.printerExport");
-            if !file.is_file() {
+            let portable = dir.join("printers.json").is_file();
+            if !file.is_file() && !portable {
                 return Ok("Printers: none in the backup".into());
             }
             if !is_admin() {
                 return Err("Printers: SafeHarbor needs to run as administrator to put the printers back. Restart it as administrator and restore again (see HOW TO RESTORE.txt to do it by hand)".into());
             }
-            let out = hidden(Command::new(printbrm()).args(["-R", "-F"]).arg(&file).args(["-O", "FORCE"])).output().map_err(|e| format!("Printers: {e}"))?;
+            let tool = printbrm();
+            if !file.is_file() || !tool.is_file() {
+                // Windows Home has no PrintBrm.
+                if portable {
+                    return restore_printers(dir);
+                }
+                return Err("Printers: this backup only has a PrintBrm file, and Windows Home doesn't include that tool. Back up again with this version of SafeHarbor to put printers back here".into());
+            }
+            let out = hidden(Command::new(tool).args(["-R", "-F"]).arg(&file).args(["-O", "FORCE"])).output().map_err(|e| format!("Printers: {e}"))?;
             if out.status.success() {
                 Ok("Printers put back with their drivers, ports and settings".into())
             } else {
@@ -368,6 +377,62 @@ fn reload_pointers() {
 fn printbrm() -> PathBuf {
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
     Path::new(&windir).join("System32").join("spool").join("tools").join("PrintBrm.exe")
+}
+
+/// Save the printers with commands every edition of Windows has: printers.json, plus each
+/// printer's driver and settings in subfolders.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn save_printers(dir: &Path) -> Result<(), String> {
+    let text = printer_script(include_str!("printers_backup.ps1"), dir)?;
+    match text.lines().find_map(|l| l.trim().strip_prefix("ERROR:")) {
+        Some(why) => Err(format!("Windows couldn't save the printers ({why})")),
+        None if dir.join("printers.json").is_file() => Ok(()),
+        None => Err("Windows couldn't save the printers".into()),
+    }
+}
+
+/// Put back the printers `save_printers` saved.
+fn restore_printers(dir: &Path) -> Result<String, String> {
+    printer_summary(&printer_script(include_str!("printers_restore.ps1"), dir).map_err(|e| format!("Printers: {e}"))?)
+}
+
+fn printer_script(script: &str, dir: &Path) -> Result<String, String> {
+    let script = format!("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8\n{script}");
+    let out = hidden(Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script]).env("SH_DIR", dir))
+        .output()
+        .map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    if text.trim().is_empty() && !out.status.success() {
+        return Err(output_tail(&out));
+    }
+    Ok(text)
+}
+
+/// Turn the lines from printers_restore.ps1 into one log message.
+fn printer_summary(text: &str) -> Result<String, String> {
+    let with = |tag: &str| -> Vec<&str> { text.lines().filter_map(|l| l.trim().strip_prefix(tag)).collect() };
+    if let Some(why) = with("ERROR:").first() {
+        return Err(format!("Printers: Windows couldn't put them back ({why})"));
+    }
+    let (added, have, plug, failed) = (with("OK|"), with("HAVE|"), with("PLUG|"), with("FAIL|"));
+    let mut parts = Vec::new();
+    if !added.is_empty() {
+        parts.push(format!("put back {}", added.join(", ")));
+    }
+    if !have.is_empty() {
+        parts.push(format!("already on this PC: {}", have.join(", ")));
+    }
+    if !plug.is_empty() {
+        parts.push(format!("driver ready, but connect or add it in Windows Settings: {}", plug.join(", ")));
+    }
+    if !failed.is_empty() {
+        parts.push(format!("couldn't put back {}", failed.join("; ")));
+    }
+    if parts.is_empty() {
+        return Ok("Printers: the old PC had none to put back".into());
+    }
+    let msg = format!("Printers: {}", parts.join(". "));
+    if failed.is_empty() { Ok(msg) } else { Err(msg) }
 }
 
 /// The last few lines a command printed (for the log when it fails).
@@ -638,25 +703,31 @@ pub fn gather(g: crate::items::Gen) -> Result<PathBuf, String> {
             crate::creds::export_browser_passwords(&dir)?;
         }
         Gen::Printers => {
-            let tool = printbrm();
-            if !tool.is_file() {
-                return Err("Windows' printer migration tool (PrintBrm) isn't on this PC".into());
-            }
             if !is_admin() {
                 return Err("saving printers needs SafeHarbor to run as administrator".into());
             }
+            // Always saved, so the backup can also be restored on Windows Home, which has no PrintBrm.
+            let portable = save_printers(&dir);
+            let tool = printbrm();
             let file = dir.join("printers.printerExport");
-            let out = hidden(Command::new(&tool).args(["-B", "-F"]).arg(&file).args(["-O", "FORCE"])).output().map_err(|e| e.to_string())?;
-            if !file.is_file() {
-                return Err(format!("Windows couldn't save the printers ({})", output_tail(&out)));
+            if tool.is_file() {
+                let out = hidden(Command::new(&tool).args(["-B", "-F"]).arg(&file).args(["-O", "FORCE"])).output().map_err(|e| e.to_string())?;
+                if !file.is_file() && portable.is_err() {
+                    return Err(format!("Windows couldn't save the printers ({})", output_tail(&out)));
+                }
+            } else {
+                portable?;
             }
-            let _ = std::fs::write(
-                dir.join("HOW TO RESTORE.txt"),
-                "SafeHarbor puts these printers back automatically when it restores this backup as administrator.\r\n\r\n\
-                 To do it by hand, open a Command Prompt as administrator and run:\r\n\
-                 %WINDIR%\\System32\\spool\\tools\\PrintBrm.exe -R -F printers.printerExport -O FORCE\r\n\
-                 (run it from this folder, or give the full path to printers.printerExport)\r\n",
-            );
+            let mut how = String::from("SafeHarbor puts these printers back automatically when it restores this backup as administrator.\r\n");
+            if file.is_file() {
+                how.push_str(
+                    "\r\nTo do it by hand (not on Windows Home), open a Command Prompt as administrator and run:\r\n\
+                     %WINDIR%\\System32\\spool\\tools\\PrintBrm.exe -R -F printers.printerExport -O FORCE\r\n\
+                     (run it from this folder, or give the full path to printers.printerExport)\r\n",
+                );
+            }
+            how.push_str("\r\nThe drivers folder has the printer drivers: to install one by hand, right-click its .inf file and click Install.\r\n");
+            let _ = std::fs::write(dir.join("HOW TO RESTORE.txt"), how);
         }
         Gen::OfficeKeys => {
             std::fs::write(dir.join("office-keys.txt"), crate::creds::office_key_report()).map_err(|e| e.to_string())?;
@@ -1043,5 +1114,43 @@ mod snapshot_tests {
         let bare = r"\Device\HarddiskVolumeShadowCopy3";
         assert_eq!(snapshot_path(bare, Path::new(r"D:\x.txt")), Some(PathBuf::from(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy3\x.txt")));
         assert_eq!(snapshot_path(dev, Path::new(r"\\server\share\x")), None);
+    }
+}
+
+#[cfg(test)]
+mod printer_tests {
+    use super::*;
+
+    #[test]
+    fn summary_names_each_printer() {
+        let ok = printer_summary("OK|Office\r\nPLUG|Canon USB\r\nHAVE|Kitchen\r\n").unwrap();
+        assert!(ok.contains("put back Office") && ok.contains("Settings: Canon USB") && ok.contains("already on this PC: Kitchen"));
+        assert!(printer_summary("OK|A\nFAIL|B: no driver\n").unwrap_err().contains("couldn't put back B: no driver"));
+        assert!(printer_summary("ERROR:spooler stopped").is_err());
+        assert!(printer_summary("").is_ok());
+    }
+
+    /// Changes this PC's printers, so it only runs when asked for (as administrator).
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn printers_survive_a_round_trip_without_printbrm() {
+        let ps = |s: &str| powershell(s).unwrap().trim().to_string();
+        ps("Add-PrinterDriver -Name 'Generic / Text Only'; Add-PrinterPort -Name 'SH_Test' -PrinterHostAddress 192.0.2.10 -PortNumber 9101; \
+            Add-Printer -Name 'SH Tëst (1)' -DriverName 'Generic / Text Only' -PortName 'SH_Test' -Comment 'hello'; \
+            Set-PrintConfiguration -PrinterName 'SH Tëst (1)' -PaperSize A5");
+        let paper = "(Get-PrintConfiguration -PrinterName 'SH Tëst (1)').PaperSize";
+        assert_eq!(ps(paper), "A5");
+        let dir = staging("printer-test").unwrap();
+        save_printers(&dir).unwrap();
+        println!("{}", std::fs::read_to_string(dir.join("printers.json")).unwrap());
+        ps("Remove-Printer -Name 'SH Tëst (1)'; Start-Sleep 2; Remove-PrinterPort -Name 'SH_Test'; Remove-PrinterDriver -Name 'Generic / Text Only'");
+        assert_eq!(ps("@(Get-Printer | Where-Object Name -like 'SH*').Count"), "0");
+        let msg = restore_printers(&dir).unwrap();
+        println!("{msg}");
+        assert!(msg.contains("put back SH Tëst (1)"));
+        assert_eq!(ps("$p = Get-Printer -Name 'SH Tëst (1)'; $o = Get-PrinterPort -Name 'SH_Test'; \"$($p.DriverName)|$($p.PortName)|$($p.Comment)|$($o.PrinterHostAddress)|$($o.PortNumber)\""), "Generic / Text Only|SH_Test|hello|192.0.2.10|9101");
+        assert_eq!(ps(paper), "A5");
+        assert!(restore_printers(&dir).unwrap().contains("already on this PC: SH Tëst (1)"));
     }
 }

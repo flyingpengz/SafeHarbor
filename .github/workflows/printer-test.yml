@@ -1,0 +1,33 @@
+name: Printer test (temporary)
+on:
+  push:
+    branches: [claude/project-thread-uplnmc]
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test
+      - run: cargo test round_trip -- --ignored --nocapture
+      - name: Third-party driver, real scripts
+        if: always()
+        shell: powershell
+        run: |
+          choco install hp-universal-print-driver-pcl -y --no-progress | Select-Object -Last 15
+          Get-PrinterDriver | Format-Table Name,PrinterEnvironment,InfPath -AutoSize | Out-String -Width 250
+          $d = Get-PrinterDriver | Where-Object Name -like 'HP*' | Select-Object -First 1
+          if (-not $d) { 'no HP driver'; exit 0 }
+          Add-PrinterPort -Name HPT -PrinterHostAddress 192.0.2.11
+          Add-Printer -Name 'HP test' -DriverName $d.Name -PortName HPT
+          $env:SH_DIR = "$env:TEMP\sh"; mkdir $env:SH_DIR | Out-Null
+          powershell -NoProfile -ExecutionPolicy Bypass -File src\printers_backup.ps1
+          Get-Content "$env:SH_DIR\printers.json"
+          Get-ChildItem "$env:SH_DIR\drivers"
+          Get-Printer | Where-Object DriverName -like 'HP*' | Remove-Printer
+          Start-Sleep 3; Restart-Service Spooler -Force; Start-Sleep 3
+          Get-PrinterDriver -Name 'HP*' | Remove-PrinterDriver -RemoveFromDriverStore
+          "HP left: $(@(Get-PrinterDriver | Where-Object Name -like 'HP*').Count)"
+          Get-ChildItem C:\Windows\System32\DriverStore\FileRepository -Filter hp* | Select-Object Name
+          powershell -NoProfile -ExecutionPolicy Bypass -File src\printers_restore.ps1
+          Get-Printer -Name 'HP test' | Format-List Name,DriverName,PortName
