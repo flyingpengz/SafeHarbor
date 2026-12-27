@@ -27,8 +27,12 @@ pub fn computer_name() -> String {
 }
 
 /// The signed-in user's profile folder name. It can differ from the account name (a renamed
-/// account, or "Sam.OFFICE" on a domain), and profiles are listed by folder.
+/// account, or "Sam.OFFICE" on a domain), and profiles are listed by folder. Empty in Windows PE,
+/// where nobody is signed in: the people on the drives there are never the one running SafeHarbor.
 pub fn current_user() -> String {
+    if is_winpe() {
+        return String::new();
+    }
     let account = std::env::var("USERNAME").unwrap_or_default();
     std::env::var("USERPROFILE").ok().and_then(|p| profile_folder_name(&p)).unwrap_or(account)
 }
@@ -68,12 +72,46 @@ fn user_reg_text(_subkey: &str, _value: &str) -> Option<String> {
     None
 }
 
+/// Running from a rescue disk like Hiren's BootCD PE (Windows PE) instead of an installed Windows.
+/// Windows PE lives in memory on its own drive (X:), so nothing written there survives a restart.
+pub fn is_winpe() -> bool {
+    #[cfg(windows)]
+    {
+        use std::sync::OnceLock;
+        use windows_sys::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, HKEY_LOCAL_MACHINE, KEY_READ};
+        static PE: OnceLock<bool> = OnceLock::new();
+        *PE.get_or_init(|| {
+            // Windows PE always has this key; an installed Windows doesn't.
+            let key: Vec<u16> = r"SYSTEM\CurrentControlSet\Control\MiniNT".encode_utf16().chain(std::iter::once(0)).collect();
+            let mut h = std::ptr::null_mut();
+            let found = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, key.as_ptr(), 0, KEY_READ, &mut h) } == 0;
+            if found {
+                unsafe { RegCloseKey(h) };
+            }
+            found
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Is there an installed Windows on this drive (its registry files are there)?
+pub fn has_windows(drive_root: &str) -> bool {
+    Path::new(drive_root).join("Windows").join("System32").join("config").join("SOFTWARE").is_file()
+}
+
 /// Drive roots that exist (A: .. Z:), plus any previous Windows kept in `Windows.old` after an
 /// upgrade or reset (it has its own Users and Windows folders, like a drive from another PC).
 pub fn drives() -> Vec<String> {
     let mut out = Vec::new();
     for c in b'A'..=b'Z' {
         let d = format!("{}:\\", c as char);
+        // A rescue disk's own drive has nobody's files.
+        if is_winpe() && d.eq_ignore_ascii_case(&system_drive()) {
+            continue;
+        }
         if !Path::new(&d).exists() {
             continue;
         }
@@ -444,6 +482,10 @@ pub fn play_sound() {
 
 /// Shut the computer down after 60 seconds (`shutdown /a` cancels it).
 pub fn shutdown() {
+    // Windows PE has its own command, which doesn't wait.
+    if is_winpe() && hidden(Command::new("wpeutil").arg("shutdown")).spawn().is_ok() {
+        return;
+    }
     let _ = hidden(Command::new("shutdown").args(["/s", "/t", "60", "/c", "SafeHarbor finished. Shutting down in 60 seconds."])).spawn();
 }
 
