@@ -146,7 +146,7 @@ impl App {
                         ui.painter().rect_filled(r, egui::CornerRadius::same(RADIUS), if resp.hovered() { CARD_HOVER } else { CARD });
                         theme::check_box(ui.painter(), Rect::from_min_size(r.min + vec2(8.0, 8.0), vec2(19.0, 20.0)), self.skip_browser_cache, true);
                         ui.painter().text(r.min + vec2(34.0, 18.0), Align2::LEFT_CENTER, "Skip cache & log files", font(17.0), INK);
-                        ui.painter().text(r.min + vec2(34.0, 52.0), Align2::LEFT_CENTER, "Leaves out junk that browsers and chat apps make again", font(14.0), INK_MUTED);
+                        ui.painter().text(r.min + vec2(34.0, 52.0), Align2::LEFT_CENTER, "Leaves out junk from browsers and chat apps", font(14.0), INK_MUTED);
                         if resp.clicked() {
                             self.skip_browser_cache = !self.skip_browser_cache;
                         }
