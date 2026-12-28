@@ -27,7 +27,7 @@ Open it up and you get three choices: **Back up**, **Restore**, or **Transfer**.
 - **Office:** templates, custom dictionaries, AutoCorrect, startup stuff and ribbon customizations
 - **Apps:**
   - Dev tools: VS Code, Windows Terminal, PowerShell profiles, Git/npm config, JetBrains
-  - Chat apps: Discord, Slack, Signal, Telegram, Teams, WhatsApp, Zoom
+  - Chat apps: Discord, Slack, Signal, Telegram, Teams, WhatsApp, Zoom (caches, logs, crash dumps and temp files are skipped too)
   - Game saves: My Games, Minecraft
   - Media tools: OBS, Audacity, VLC
   - Lively Wallpaper: your wallpaper library, settings, and which wallpaper is on which screen (Store and installer versions). Lively itself has to be installed on the new PC
