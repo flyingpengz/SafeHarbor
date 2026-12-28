@@ -919,59 +919,39 @@ pub fn installed_software_csv_offline(software_hive: &Path, user_hives: &[PathBu
     if !software_hive.is_file() {
         return Err(format!("no Windows program list at \"{}\"", software_hive.display()));
     }
-    let script = r#"
+    #[cfg(not(windows))]
+    {
+        let _ = user_hives;
+        Err("only available on Windows".into())
+    }
+    #[cfg(windows)]
+    {
+        use crate::old_windows::reg::Hive;
+        // Closed again at the end, after PowerShell has let go of them.
+        let software = Hive::load(r"HKLM\SH_OLD_SW", software_hive)?;
+        // One user's damaged file shouldn't lose the PC's own programs.
+        let users: Vec<Hive> = user_hives.iter().filter(|h| h.is_file()).enumerate().filter_map(|(i, h)| Hive::load(&format!(r"HKU\SH_OLD_U{i}"), h).ok()).collect();
+        let uninstall = r"Microsoft\Windows\CurrentVersion\Uninstall\*";
+        let mut keys = vec![
+            format!(r"Registry::HKEY_LOCAL_MACHINE\{}\{uninstall}", software.key()),
+            format!(r"Registry::HKEY_LOCAL_MACHINE\{}\WOW6432Node\{uninstall}", software.key()),
+        ];
+        keys.extend(users.iter().map(|u| format!(r"Registry::HKEY_USERS\{}\Software\{uninstall}", u.key())));
+        let script = r#"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$ErrorActionPreference = 'Continue'
-$loaded = @()
-try {
-    # Left over from an earlier run that didn't finish
-    & reg.exe unload 'HKLM\SH_OLD_SW' 2>&1 | Out-Null
-    & reg.exe load 'HKLM\SH_OLD_SW' $env:SH_HIVE 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Windows couldn't open the old drive's program list" }
-    $loaded += 'HKLM\SH_OLD_SW'
-    $keys = @('Registry::HKEY_LOCAL_MACHINE\SH_OLD_SW\Microsoft\Windows\CurrentVersion\Uninstall\*',
-              'Registry::HKEY_LOCAL_MACHINE\SH_OLD_SW\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*')
-    $i = 0
-    foreach ($h in ($env:SH_USER_HIVES -split '\|' | Where-Object { $_ })) {
-        $name = "SH_OLD_U$i"
-        $i++
-        & reg.exe unload "HKU\$name" 2>&1 | Out-Null
-        & reg.exe load "HKU\$name" $h 2>&1 | Out-Null
-        if ($LASTEXITCODE -eq 0) {
-            $loaded += "HKU\$name"
-            $keys += "Registry::HKEY_USERS\$name\Software\Microsoft\Windows\CurrentVersion\Uninstall\*"
-        }
-    }
-    $csv = Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName } |
-        Sort-Object DisplayName -Unique | Select-Object DisplayName, DisplayVersion, Publisher, InstallDate |
-        ConvertTo-Csv -NoTypeInformation
-    $csv -join "`r`n"
-} catch {
-    'ERROR:' + $_.Exception.Message
-} finally {
-    # Let go of every handle before closing the files again
-    [GC]::Collect()
-    [GC]::WaitForPendingFinalizers()
-    foreach ($k in $loaded) { & reg.exe unload $k 2>&1 | Out-Null }
-}
+$keys = $env:SH_KEYS -split '\|'
+$csv = Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName } |
+    Sort-Object DisplayName -Unique | Select-Object DisplayName, DisplayVersion, Publisher, InstallDate |
+    ConvertTo-Csv -NoTypeInformation
+$csv -join "`r`n"
 "#;
-    let hives: Vec<String> = user_hives.iter().filter(|h| h.is_file()).map(|h| h.to_string_lossy().to_string()).collect();
-    let out = hidden(
-        Command::new("powershell")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
-            .env("SH_HIVE", software_hive)
-            .env("SH_USER_HIVES", hives.join("|")),
-    )
-    .output()
-    .map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    if let Some(err) = text.lines().find_map(|l| l.trim().strip_prefix("ERROR:")) {
-        return Err(err.trim().to_string());
+        let out = hidden(Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script]).env("SH_KEYS", keys.join("|"))).output().map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        if !text.contains("DisplayName") {
+            return Err(format!("no programs found on the old drive ({})", output_tail(&out)));
+        }
+        Ok(text)
     }
-    if !text.contains("DisplayName") {
-        return Err(format!("no programs found on the old drive ({})", output_tail(&out)));
-    }
-    Ok(text)
 }
 
 /// Printers as CSV text (name, driver, port).

@@ -330,7 +330,14 @@ impl App {
         } else {
             system::is_winpe().then(|| Path::new(&self.system_drive).join("Windows"))
         };
-        old.and_then(|dir| PcInfo::of_windows(&dir)).unwrap_or_else(PcInfo::running)
+        old.and_then(|dir| PcInfo::of_windows(&dir)).unwrap_or_else(|| {
+            let mut pc = PcInfo::running();
+            if system::is_winpe() {
+                // That would be the rescue disk's.
+                pc.windows.clear();
+            }
+            pc
+        })
     }
 
     /// Restores bring back the backup's own extra files and folders; there's nothing to add.

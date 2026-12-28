@@ -21,6 +21,7 @@ mod hive;
 mod items;
 mod jobs;
 mod lively;
+mod locked;
 mod mozilla;
 mod old_windows;
 mod pages;

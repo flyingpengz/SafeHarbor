@@ -96,23 +96,24 @@ impl OldWindows {
 
     #[cfg(windows)]
     fn product_key_report(&self) -> Result<String, String> {
-        let _software = reg::Hive::load(r"HKLM\SH_OLD_SW", &self.software_hive())?;
-        Ok(crate::creds::product_key_report_from("SH_OLD_SW", "read from the drive"))
+        let software = reg::Hive::load(r"HKLM\SH_OLD_SW", &self.software_hive())?;
+        Ok(crate::creds::product_key_report_from(software.key(), "read from the drive"))
     }
 
     #[cfg(windows)]
     fn printers(&self) -> Result<(Vec<OldPrinter>, Vec<Driver>), String> {
         use reg::{Hive, Key};
-        let _system = Hive::load(r"HKLM\SH_OLD_SYS", &self.config("SYSTEM"))?;
-        let _software = Hive::load(r"HKLM\SH_OLD_SW", &self.software_hive())?;
-        let current = Key::machine(r"SH_OLD_SYS\Select").and_then(|k| k.number("Current")).unwrap_or(1);
-        let control = format!(r"SH_OLD_SYS\ControlSet{current:03}\Control");
+        let system = Hive::load(r"HKLM\SH_OLD_SYS", &self.config("SYSTEM"))?;
+        let software = Hive::load(r"HKLM\SH_OLD_SW", &self.software_hive())?;
+        let (system, software) = (system.key(), software.key());
+        let current = Key::machine(&format!(r"{system}\Select")).and_then(|k| k.number("Current")).unwrap_or(1);
+        let control = format!(r"{system}\ControlSet{current:03}\Control");
         let print = format!(r"{control}\Print");
 
         // Windows keeps the printers in one of these and makes the other a link to it. Links are
         // never followed: they'd lead to the printers of the Windows that's running.
         let mut printers: Vec<OldPrinter> = Vec::new();
-        for list in [format!(r"{print}\Printers"), r"SH_OLD_SW\Microsoft\Windows NT\CurrentVersion\Print\Printers".to_string()] {
+        for list in [format!(r"{print}\Printers"), format!(r"{software}\Microsoft\Windows NT\CurrentVersion\Print\Printers")] {
             for key in Key::machine(&list).map(|k| k.children()).unwrap_or_default() {
                 let Some(name) = key.text("Name") else { continue };
                 if printers.iter().any(|p| p.name.eq_ignore_ascii_case(&name)) {
@@ -158,10 +159,9 @@ impl OldWindows {
 
         // Printers shared by other computers are kept with each user.
         for (i, file) in self.user_hives.iter().filter(|h| h.is_file()).enumerate() {
-            let name = format!("SH_OLD_U{i}");
             // One user's damaged file shouldn't lose the PC's own printers.
-            let Ok(_user) = Hive::load(&format!(r"HKU\{name}"), file) else { continue };
-            for key in Key::user(&format!(r"{name}\Printers\Connections")).map(|k| k.child_names()).unwrap_or_default() {
+            let Ok(user) = Hive::load(&format!(r"HKU\SH_OLD_U{i}"), file) else { continue };
+            for key in Key::user(&format!(r"{}\Printers\Connections", user.key())).map(|k| k.child_names()).unwrap_or_default() {
                 let name = connection_name(&key);
                 if !printers.iter().any(|p| p.name.eq_ignore_ascii_case(&name)) {
                     printers.push(OldPrinter { name, connection: true, ..Default::default() });
@@ -247,30 +247,59 @@ fn printers_csv(printers: &[OldPrinter]) -> String {
 }
 
 #[cfg(windows)]
-mod reg {
+pub mod reg {
+    use crate::locked::TempCopy;
     use std::path::Path;
     use std::process::Command;
     use windows_sys::Win32::System::Registry::*;
 
     /// A registry file opened under a temporary name, closed again when dropped. Keys opened in it
     /// must be dropped first, or Windows keeps the file open.
-    pub struct Hive(String);
+    pub struct Hive {
+        name: String,
+        /// Set when a copy had to be opened, deleted after closing it.
+        _copy: Option<TempCopy>,
+    }
 
     impl Hive {
+        /// Its key's name, under HKEY_LOCAL_MACHINE or HKEY_USERS.
+        pub fn key(&self) -> &str {
+            self.name.split_once('\\').map_or(&self.name, |(_, key)| key)
+        }
+
         pub fn load(name: &str, file: &Path) -> Result<Hive, String> {
             // Left over from an earlier run that didn't finish
             unload(name);
-            let out = crate::system::hidden(Command::new("reg").args(["load", name]).arg(file)).output().map_err(|e| e.to_string())?;
-            if !out.status.success() {
-                return Err(format!("Windows couldn't open the old registry file \"{}\" ({})", file.display(), crate::system::output_tail(&out)));
+            // Still there: something is using it, so take another name.
+            let name = if exists(name) { &format!("{name}_{}", std::process::id()) } else { name };
+            let Err(why) = load(name, file) else { return Ok(Hive { name: name.to_string(), _copy: None }) };
+            // Another program can have it open (backup and repair tools load these files too), or
+            // the drive can't be written to. A copy has neither problem.
+            let folder = format!("hive_{}", name.rsplit('\\').next().unwrap_or(name));
+            let copied = TempCopy::new(file, &folder).map_err(|e| e.to_string()).and_then(|c| load(name, &c.file).map(|()| c));
+            match copied {
+                Ok(copy) => Ok(Hive { name: name.to_string(), _copy: Some(copy) }),
+                Err(e) => Err(format!("Windows couldn't open the old registry file ({why}), nor a copy of it ({e}): \"{}\"", file.display())),
             }
-            Ok(Hive(name.to_string()))
         }
+    }
+
+    fn exists(name: &str) -> bool {
+        match name.split_once('\\') {
+            Some(("HKU", key)) => Key::user(key).is_some(),
+            Some((_, key)) => Key::machine(key).is_some(),
+            None => false,
+        }
+    }
+
+    fn load(name: &str, file: &Path) -> Result<(), String> {
+        let out = crate::system::hidden(Command::new("reg").args(["load", name]).arg(file)).output().map_err(|e| e.to_string())?;
+        if out.status.success() { Ok(()) } else { Err(crate::system::output_tail(&out)) }
     }
 
     impl Drop for Hive {
         fn drop(&mut self) {
-            unload(&self.0);
+            unload(&self.name);
         }
     }
 

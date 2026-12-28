@@ -3,7 +3,7 @@
 //! other people's profiles and for a drive from another PC. Only what's needed is read: these
 //! files can be hundreds of MB.
 
-use std::fs::File;
+use crate::locked::{self, ReadSeek};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -13,7 +13,7 @@ const BASE: u64 = 0x1000;
 const MAX_CELL: u32 = 1 << 20;
 
 pub struct Hive {
-    file: File,
+    file: Box<dyn ReadSeek>,
     root: u32,
 }
 
@@ -49,9 +49,9 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 impl Hive {
-    /// None when the file isn't there, isn't a registry file, or is in use by Windows.
+    /// None when the file isn't there, isn't a registry file, or is locked and can't be read anyway.
     pub fn open(path: &Path) -> Option<Hive> {
-        let mut file = File::open(path).ok()?;
+        let mut file = locked::open(path).ok()?;
         let mut head = [0u8; 0x28];
         file.read_exact(&mut head).ok()?;
         if &head[..4] != b"regf" {
