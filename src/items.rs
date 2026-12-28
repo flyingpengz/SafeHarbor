@@ -106,6 +106,10 @@ pub enum Gen {
     /// Not gathered: the local group policy folder is copied like any folder, then applied with
     /// `gpupdate` once restored.
     LocalPolicies,
+    /// Not gathered: copied fonts, added to Windows' list of fonts once restored (everyone's, and
+    /// the signed-in user's own).
+    Fonts,
+    UserFonts,
 }
 
 impl Gen {
@@ -288,6 +292,7 @@ pub static CATALOG: &[ItemDef] = &[
         &["{P}AppData\\Roaming\\Microsoft\\Windows\\Recent\\AutomaticDestinations\\f01b4d95cf55d32a.automaticDestinations-ms"],
         ("QA", YEL),
     ),
+    user("UserFonts", "Fonts installed for this user", PersonalFolders, &["{P}AppData\\Local\\Microsoft\\Windows\\Fonts"], false, ("Aa", GRY)),
     gen_in("MappedDrives", "Mapped network drives", PersonalFolders, Gen::MappedDrives, true, ("Z:", TEAL)),
     gen_in("Accessibility", "Accessibility, mouse & pointer settings", PersonalFolders, Gen::Accessibility, true, ("Ax", BLUE)),
     // ---- Web browsers ----
@@ -496,7 +501,8 @@ pub static CATALOG: &[ItemDef] = &[
     public("PublicDownloads", "Public downloads", &["{D}Users\\Public\\Downloads"], ("↓", TEAL)),
     public("ExpressInvoice", "NCH Express Invoice data", &["{D}ProgramData\\NCH Software\\ExpressInvoice"], ("EI", GRN)),
     public("QuickBooks", "Intuit QuickBooks data (experimental)", &["{D}Users\\Public\\Documents\\Intuit\\QuickBooks"], ("QB", GRN)),
-    public("Fonts", "Fonts", &["{D}Windows\\Fonts"], ("Aa", GRY)),
+    // Only the ones that didn't come with Windows (see fonts.rs).
+    public("Fonts", "Added fonts", &["{D}Windows\\Fonts"], ("Aa", GRY)),
     // Put back with gpupdate after a restore (see Gen::LocalPolicies).
     public("LocalPolicies", "Local group policies", &["{D}Windows\\System32\\GroupPolicy"], ("GP", GRY)),
     public_file(
@@ -578,7 +584,7 @@ pub const BROWSER_CACHE_DIRS: &[&str] = &[
 /// Turn a template into a real path.
 /// Personal folders Windows or OneDrive can move somewhere else (OneDrive "Known Folder Move"
 /// puts Desktop, Documents and Pictures under `OneDrive\`).
-const MOVABLE_FOLDERS: &[&str] = &["Desktop", "Documents", "Pictures", "Music", "Videos", "Downloads"];
+pub const MOVABLE_FOLDERS: &[&str] = &["Desktop", "Documents", "Pictures", "Music", "Videos", "Downloads"];
 
 pub fn resolve(template: &str, profile: &str, drive_root: &str) -> String {
     if !profile.is_empty() {

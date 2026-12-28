@@ -15,11 +15,14 @@
 mod app;
 mod creds;
 mod engine;
+mod fonts;
+mod hive;
 mod items;
 mod jobs;
 mod lively;
 mod mozilla;
 mod pages;
+mod pc;
 mod settings;
 #[cfg(any(windows, test))]
 mod soft;

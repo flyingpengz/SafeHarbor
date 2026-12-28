@@ -316,7 +316,7 @@ fn reg_binary(subkey: &str, value: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(windows)]
-fn reg_sz(subkey: &str, value: &str) -> Option<String> {
+pub fn reg_sz(subkey: &str, value: &str) -> Option<String> {
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
     let (sk, v) = (wide(subkey), wide(value));
     let mut size: u32 = 0;

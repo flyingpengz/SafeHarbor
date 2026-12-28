@@ -2,8 +2,10 @@
 //! The drawing code is in ui.rs.
 
 use crate::engine::{self, AfterJob, BackupIndex, IndexEntry, JobHandle, JobSpec, Mode, OnExists, Source, Task};
+use crate::fonts;
 use crate::items::{self, Category, ItemDef, Kind, Scope, CATALOG};
 use crate::lively::{self, Moved};
+use crate::pc::PcInfo;
 use crate::settings::Settings;
 use crate::system;
 use std::collections::HashMap;
@@ -312,12 +314,22 @@ impl App {
         let mut root = folder_path(&self.backup_location);
         if self.use_subfolder {
             let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-            let sub = self.subfolder_pattern.replace("#DATE#", &date).replace("#COMPUTERNAME#", &system::computer_name());
+            let sub = self.subfolder_pattern.replace("#DATE#", &date).replace("#COMPUTERNAME#", &self.pc().name);
             for part in sub.split('\\').filter(|s| !s.is_empty()) {
                 root.push(part);
             }
         }
         root
+    }
+
+    /// The PC being backed up, or the one restored or transferred to.
+    fn pc(&self) -> PcInfo {
+        let old = if self.mode == Mode::Backup {
+            (!self.source_is_running()).then(|| PathBuf::from(&self.windows_dir))
+        } else {
+            system::is_winpe().then(|| Path::new(&self.system_drive).join("Windows"))
+        };
+        old.and_then(|dir| PcInfo::of_windows(&dir)).unwrap_or_else(PcInfo::running)
     }
 
     /// Restores bring back the backup's own extra files and folders; there's nothing to add.
@@ -368,10 +380,15 @@ impl App {
                 if item.kind == Kind::Wallpaper {
                     let me = system::current_user();
                     if user.map(|u| u.eq_ignore_ascii_case(&me)).unwrap_or(false) && self.source_is_running() {
-                        if let Some(w) = system::wallpaper_path() {
+                        if let Some(w) = system::wallpaper_path().filter(|w| Path::new(w).is_file()) {
                             return vec![w];
                         }
+                    } else if let Some(w) = system::old_wallpaper(&profile).0 {
+                        return vec![w];
                     }
+                }
+                if item.id == "OneDrive" {
+                    return system::onedrive_folders(&profile);
                 }
                 item.paths.iter().map(|t| items::resolve(t, &profile, &self.source_drive)).collect()
             }
@@ -454,7 +471,14 @@ impl App {
             // fills in each user's paths, which is what gets copied.
             let found = if item.scope == Scope::User { users.iter().filter(|u| self.item_found(u, item)).count() > 0 } else { self.item_found("", item) };
             // Everything that's found is ticked, except the opt-in items (see is_opt_in).
-            self.checked.insert(item.id, found && !is_opt_in(item));
+            let wanted = match item.id {
+                // On a rescue disk the PC may never start again, and nothing gets downloaded there.
+                "OneDrive" => system::is_winpe() && self.mode == Mode::Backup,
+                // Windows' font folder and list can only be changed as administrator.
+                "Fonts" => self.mode == Mode::Backup || self.is_admin,
+                _ => !is_opt_in(item),
+            };
+            self.checked.insert(item.id, found && wanted);
         }
         self.viewing = 0;
         self.checks_ready = true;
@@ -707,6 +731,7 @@ impl App {
         let mut lively_left_out: Vec<PathBuf> = Vec::new();
         let me = system::current_user();
         let mut entries = Vec::new();
+        let mut no_repeats: Vec<usize> = Vec::new();
         let date = chrono::Local::now().format("%Y-%m-%d").to_string();
         let backup_root = self.backup_root();
         let users = self.source_users();
@@ -734,7 +759,7 @@ impl App {
                             if multi {
                                 stored.push(i.to_string());
                             }
-                            let source = make_source(item, src);
+                            let source = make_source(item, src, None);
                             let is_file = matches!(source, Source::File(_));
                             let file_name = Path::new(src).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
                             if is_file {
@@ -748,10 +773,13 @@ impl App {
                                     .iter()
                                     .find(|t| items::resolve(t, &profile, &self.source_drive).eq_ignore_ascii_case(src))
                                     .map(|t| t.to_string())
-                                    .unwrap_or_else(|| src.clone())
+                                    .unwrap_or_else(|| in_profile(src, &profile).map(|rest| format!("{{P}}{rest}")).unwrap_or_else(|| src.clone()))
                             };
-                            // The wallpaper's fit (Fill, Fit, Tile...), read from the signed-in user's settings.
-                            let extra = if item.kind == Kind::Wallpaper && self.can_gather(user) { system::wallpaper_style().map(|(s, t)| format!("{s},{t}")) } else { None };
+                            // The wallpaper's fit (Fill, Fit, Tile...).
+                            let extra = if item.kind == Kind::Wallpaper { self.wallpaper_fit(user).map(|(s, t)| format!("{s},{t}")) } else { None };
+                            if item.id == "OneDrive" {
+                                no_repeats.push(tasks.len());
+                            }
                             tasks.push(Task { label: format!("{} - {}", user, item.label), source, target: backup_root.join(&stored) });
                             if item.id == lively::ITEM {
                                 let plan = lively::plan(Path::new(src), &self.source_drive, &self.system_drive);
@@ -806,7 +834,11 @@ impl App {
                         if multi {
                             stored.push(i.to_string());
                         }
-                        let source = make_source(item, src);
+                        let source = make_source(item, src, None);
+                        if matches!(&source, Source::Dir { patterns: Some(names), .. } if names.is_empty()) {
+                            // No fonts were added on this PC.
+                            continue;
+                        }
                         let is_file = matches!(source, Source::File(_));
                         if is_file {
                             stored.push(Path::new(src).file_name().unwrap_or_default());
@@ -954,7 +986,17 @@ impl App {
                         };
                         let src = root.join(&entry.stored);
                         for target in targets {
-                            let source = if entry.is_file { Source::File(src.clone()) } else { Source::Dir { path: src.clone(), patterns: None, browser: false, flat: false } };
+                            let source = if entry.is_file {
+                                Source::File(src.clone())
+                            } else if self.restore_to_original && matches!(entry.item.as_str(), "Fonts" | "UserFonts") {
+                                let mine = entry.user.as_ref().is_none_or(|u| self.links.iter().any(|(s, t)| s == u && t.eq_ignore_ascii_case(&me)));
+                                if mine {
+                                    apply_after.push((if entry.item == "Fonts" { items::Gen::Fonts } else { items::Gen::UserFonts }, src.clone()));
+                                }
+                                Source::Dir { path: src.clone(), patterns: Some(fonts::missing(&src, &target)), browser: false, flat: true }
+                            } else {
+                                Source::Dir { path: src.clone(), patterns: None, browser: false, flat: false }
+                            };
                             tasks.push(Task { label: label.clone(), source, target });
                         }
                     }
@@ -973,9 +1015,7 @@ impl App {
                                     .join(Path::new(&src).file_name().unwrap_or_default());
                                 if dst_user.eq_ignore_ascii_case(&me) {
                                     set_wallpaper = Some(w.clone());
-                                    if self.can_gather(src_user) {
-                                        wallpaper_style = system::wallpaper_style();
-                                    }
+                                    wallpaper_style = self.wallpaper_fit(src_user);
                                 }
                                 w
                             } else {
@@ -984,11 +1024,18 @@ impl App {
                                     Some(t) => PathBuf::from(items::resolve(t, &dst_profile, &self.system_drive)),
                                     // A file picked by hand goes where the program looks for it.
                                     None if item.kind == Kind::File => PathBuf::from(items::resolve(item.paths[0], &dst_profile, &self.system_drive)),
+                                    None if item.id == "OneDrive" => PathBuf::from(&dst_profile).join(Path::new(&src).file_name().unwrap_or_default()),
                                     None => PathBuf::from(&dst_profile).join(item.id),
                                 }
                             };
                             let label = format!("{} => {} - {}", src_user, dst_user, item.label);
-                            tasks.push(Task { label: label.clone(), source: make_source(item, &src), target: target.clone() });
+                            if item.id == "OneDrive" {
+                                no_repeats.push(tasks.len());
+                            }
+                            if item.id == "UserFonts" && dst_user.eq_ignore_ascii_case(&me) {
+                                apply_after.push((items::Gen::UserFonts, PathBuf::from(&src)));
+                            }
+                            tasks.push(Task { label: label.clone(), source: make_source(item, &src, Some(&target)), target: target.clone() });
                             if item.id == lively::ITEM {
                                 let plan = lively::plan(Path::new(&src), &self.source_drive, &self.system_drive);
                                 let mut moved = Moved::new(Path::new(&src), &target, src_user, &dst_profile, &self.system_drive, dst_user.eq_ignore_ascii_case(&me));
@@ -1022,7 +1069,10 @@ impl App {
                             let tpl = item.paths.iter().find(|t| items::resolve(t, "", &self.source_drive).eq_ignore_ascii_case(&src));
                             let Some(t) = tpl else { continue };
                             let target = PathBuf::from(items::resolve(t, "", &self.system_drive));
-                            tasks.push(Task { label: item.label.to_string(), source: make_source(item, &src), target });
+                            if item.id == "Fonts" {
+                                apply_after.push((items::Gen::Fonts, PathBuf::from(&src)));
+                            }
+                            tasks.push(Task { label: item.label.to_string(), source: make_source(item, &src, Some(&target)), target });
                         }
                     }
                 }
@@ -1043,11 +1093,12 @@ impl App {
             apply_after.clear();
         }
 
+        let pc = self.pc();
         let index = if self.mode == Mode::Backup {
             Some(BackupIndex {
                 app: APP_NAME.into(),
                 version: 1,
-                computer: system::computer_name(),
+                computer: pc.name.clone(),
                 date: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
                 source_drive: self.source_drive.clone(),
                 users: users.clone(),
@@ -1059,6 +1110,9 @@ impl App {
         JobSpec {
             mode: self.mode,
             tasks,
+            no_repeats,
+            not_chosen: if self.mode == Mode::Restore { vec![] } else { self.not_chosen() },
+            pc,
             exclude_files: if self.exclude_files_on { items::split_patterns(&self.exclude_files) } else { vec![] },
             exclude_dirs: self.exclude_folders.iter().filter(|_| self.exclude_folders_on).map(PathBuf::from).chain(lively_left_out).collect(),
             skip_browser_cache: self.skip_browser_cache,
@@ -1093,6 +1147,38 @@ impl App {
             event_log: self.settings.event_log,
             email: if self.settings.email.when == crate::settings::EmailWhen::Never { None } else { Some(self.settings.email.clone()) },
         }
+    }
+
+    /// How a user's wallpaper fits the screen.
+    fn wallpaper_fit(&self, user: &str) -> Option<(String, String)> {
+        if self.can_gather(user) {
+            system::wallpaper_style()
+        } else {
+            system::old_wallpaper(&system::profile_root(&self.source_drive, user)).1
+        }
+    }
+
+    /// Folders with the users' own files that a backup or transfer would leave out without a word:
+    /// OneDrive when it isn't ticked, and a usual folder that still has files after it was moved.
+    fn not_chosen(&self) -> Vec<(String, PathBuf, String)> {
+        let mut out = Vec::new();
+        for user in self.source_users() {
+            let profile = system::profile_root(&self.source_drive, &user);
+            let ticked = self.is_checked("OneDrive");
+            let chosen: Vec<String> = items::find("OneDrive").filter(|_| ticked).map(|i| self.sources_for(&user, i)).unwrap_or_default();
+            for dir in system::onedrive_folders(&profile) {
+                if !chosen.iter().any(|c| c.trim_end_matches('\\').eq_ignore_ascii_case(&dir)) {
+                    out.push((user.clone(), PathBuf::from(dir), "Tick \"Microsoft OneDrive\" to include them.".to_string()));
+                }
+            }
+            for name in items::MOVABLE_FOLDERS {
+                let usual = Path::new(&profile).join(name);
+                if self.is_checked(name) && system::known_folder(&profile, name).is_some() && system::has_files(&usual) {
+                    out.push((user.clone(), usual, format!("Windows uses another folder for {name} now: add this one under \"Extra files and folders\" to include them.")));
+                }
+            }
+        }
+        out
     }
 
     pub fn start_job(&mut self, ctx: &egui::Context) {
@@ -1189,10 +1275,9 @@ impl App {
 
 /// Items that are never ticked automatically (nor by "Select all"), only by hand:
 /// passwords & keys (sensitive), whole cloud folders (already in the cloud, and copying them can
-/// download gigabytes), the Windows Fonts folder (on every PC, mostly Windows' own fonts) and
-/// Steam games (often hundreds of GB).
+/// download gigabytes) and Steam games (often hundreds of GB).
 pub fn is_opt_in(item: &ItemDef) -> bool {
-    matches!(item.category, Category::Security | Category::Cloud) || matches!(item.id, "Fonts" | "Steam" | "LocalPolicies")
+    matches!(item.category, Category::Security | Category::Cloud) || matches!(item.id, "Steam" | "LocalPolicies")
 }
 
 /// A selected item that copies a whole folder, so anything inside it doesn't need its own copy.
@@ -1201,8 +1286,20 @@ fn is_whole_folder(item: &ItemDef) -> bool {
     item.kind == Kind::Folder && !item.browser && item.category != Category::Cloud
 }
 
-fn make_source(item: &ItemDef, path: &str) -> Source {
+/// `C:\Users\Sam\OneDrive - Work` -> `OneDrive - Work` (None when it's outside the profile).
+fn in_profile<'a>(path: &'a str, profile: &str) -> Option<&'a str> {
+    let profile = profile.trim_end_matches('\\');
+    path.get(..profile.len()).filter(|p| p.eq_ignore_ascii_case(profile))?;
+    path[profile.len()..].strip_prefix('\\').filter(|rest| !rest.is_empty())
+}
+
+/// `target`: where a transfer copies it to.
+fn make_source(item: &ItemDef, path: &str, target: Option<&Path>) -> Source {
     let p = PathBuf::from(path);
+    if item.id == "UserFonts" || (item.id == "Fonts" && fonts::is_windows_fonts(&p)) {
+        let names = target.map(|t| fonts::missing(&p, t)).unwrap_or_else(|| fonts::added(&p));
+        return Source::Dir { path: p, patterns: Some(names), browser: false, flat: true };
+    }
     match item.kind {
         Kind::Patterns(pats) => Source::Dir { path: p, patterns: Some(pats.iter().map(|s| s.to_string()).collect()), browser: false, flat: false },
         Kind::File | Kind::Wallpaper => {
@@ -1271,6 +1368,80 @@ mod tests {
             assert!(spec.tasks.iter().any(|t| t.label == label), "{user}'s desktop is missing");
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A drive with a Windows that isn't running, where OneDrive has moved Documents: they're found
+    /// past the links Windows keeps in the usual folder, and the PC's own name and wallpaper are used.
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_with_onedrive_folders() {
+        use crate::hive::testing::hive;
+        // Once with the user's registry file, once without (in use, or damaged).
+        for registry in [true, false] {
+            let base = std::env::temp_dir().join(format!("sh_onedrive_job_{}_{registry}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let ann = base.join("Users").join("Ann");
+            let (docs, one, config) = (ann.join("Documents"), ann.join("OneDrive"), base.join("Windows").join("System32").join("config"));
+            for d in [&docs, &ann.join("Music"), &one.join("Documents").join("Empty"), &one.join("Attachments"), &config] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            std::fs::write(ann.join("Music").join("song.mp3"), "x").unwrap();
+            assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(docs.join("My Music")).arg(ann.join("Music")).output().unwrap().status.success());
+            std::fs::write(one.join("Documents").join("letter.docx"), "letter").unwrap();
+            std::fs::write(one.join("Attachments").join("scan.pdf"), "scan").unwrap();
+            std::fs::write(ann.join("beach.jpg"), "beach").unwrap();
+            if registry {
+                std::fs::write(
+                    ann.join("NTUSER.DAT"),
+                    hive(&[
+                        (r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders", "Personal", r"C:\Users\Ann\OneDrive\Documents"),
+                        (r"Control Panel\Desktop", "WallPaper", r"C:\Users\Ann\beach.jpg"),
+                        (r"Control Panel\Desktop", "WallpaperStyle", "10"),
+                    ]),
+                )
+                .unwrap();
+                std::fs::write(config.join("SYSTEM"), hive(&[(r"ControlSet001\Control\ComputerName\ComputerName", "ComputerName", "ANNS-PC")])).unwrap();
+            }
+            let mut app = App::base(None);
+            app.source_drive = format!("{}\\", base.display());
+            app.windows_dir = base.join("Windows").display().to_string();
+            app.refresh_profiles();
+            app.user_checked = vec![true];
+            app.backup_location = base.join("out").display().to_string();
+            app.use_subfolder = true;
+            app.subfolder_pattern = "#COMPUTERNAME#".into();
+            app.init_checks();
+            assert!(!app.is_checked("OneDrive"));
+            let finish = |app: &App| {
+                let handle = engine::start(app.build_spec(), || {});
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    let p = handle.progress.lock().unwrap();
+                    if p.phase == engine::Phase::Done {
+                        return p.clone();
+                    }
+                }
+            };
+            let missed = |p: &engine::Progress| p.log.iter().any(|l| l.text.contains("Ann: 1 file(s)") && l.text.contains("scan.pdf"));
+            let p = finish(&app);
+            assert!(missed(&p), "{:#?}", p.log);
+            let root = app.backup_root();
+            assert_eq!(root.ends_with("ANNS-PC"), registry, "{}", root.display());
+            assert!(root.join(r"Ann\Documents\letter.docx").is_file() && root.join(r"Ann\Documents\Empty").is_dir());
+            assert!(!root.join(r"Ann\Documents\My Music").exists());
+            if registry {
+                assert!(root.join(r"Ann\Wallpaper\beach.jpg").is_file());
+                let index = BackupIndex::load(&engine::index_file(&root)).unwrap();
+                assert_eq!(index.computer, "ANNS-PC");
+                assert_eq!(index.entries.iter().find(|e| e.item == "Wallpaper").unwrap().extra.as_deref(), Some("10,0"));
+            }
+            app.checked.insert("OneDrive", true);
+            let p = finish(&app);
+            assert!(!missed(&p), "{:#?}", p.log);
+            assert!(root.join(r"Ann\OneDrive\Attachments\scan.pdf").is_file() && !root.join(r"Ann\OneDrive\Documents").exists());
+            let _ = std::fs::remove_dir(docs.join("My Music"));
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 
     #[cfg(windows)]

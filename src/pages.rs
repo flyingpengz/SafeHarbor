@@ -44,7 +44,7 @@ impl App {
     fn select_all_row(&mut self, ui: &mut Ui, area: Rect, scope: Scope) {
         let painter = ui.painter().clone();
         let user = if scope == Scope::User { self.source_users().get(self.viewing).cloned().unwrap_or_default() } else { String::new() };
-        // Opt-in items (passwords & keys, cloud folders, fonts, Steam) are left as they are.
+        // Opt-in items (passwords & keys, cloud folders, Steam) are left as they are.
         let mut found = Vec::new();
         for i in self.visible_items(scope) {
             if !crate::app::is_opt_in(i) && self.item_found(&user, i) {

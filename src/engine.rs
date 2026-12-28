@@ -8,6 +8,7 @@
 
 use crate::items::{self, Gen, Report};
 use crate::lively::{self, Moved};
+use crate::pc::PcInfo;
 use crate::system;
 use serde::{Deserialize, Serialize};
 use crate::settings::{EmailSettings, LogKeep};
@@ -217,6 +218,14 @@ fn earlier_backups(location: &Path, tasks: &[Task]) -> Vec<PathBuf> {
 pub struct JobSpec {
     pub mode: Mode,
     pub tasks: Vec<Task>,
+    /// Tasks (by position) that leave out what other tasks already copy: a OneDrive folder holds
+    /// the Desktop, Documents and Pictures it took over, and those keep their own place.
+    pub no_repeats: Vec<usize>,
+    /// Folders that hold a user's files but weren't chosen: (user, folder, how to include it).
+    /// Files in them that no task copies get a warning.
+    pub not_chosen: Vec<(String, PathBuf, String)>,
+    /// The PC the files come from (backup) or go to.
+    pub pc: PcInfo,
     pub exclude_files: Vec<String>,
     pub exclude_dirs: Vec<PathBuf>,
     pub skip_browser_cache: bool,
@@ -581,9 +590,13 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
         Mode::Restore => "Starting restoration",
         Mode::Transfer => "Starting transfer",
     };
-    ctx.log(Level::Title, format!("{} - {} on {}", starting, started.format("%Y/%m/%d %H:%M"), system::computer_name()));
+    ctx.log(Level::Title, format!("{} - {} on {}", starting, started.format("%Y/%m/%d %H:%M"), spec.pc.name));
+    let details = spec.pc.details();
+    if !details.is_empty() {
+        ctx.log(Level::Info, format!("{}: {}", spec.pc.name, details));
+    }
     if spec.event_log {
-        system::write_event("INFORMATION", 1, &format!("SafeHarbor: {} started on {}", spec.mode.log_prefix().to_lowercase(), system::computer_name()));
+        system::write_event("INFORMATION", 1, &format!("SafeHarbor: {} started on {}", spec.mode.log_prefix().to_lowercase(), spec.pc.name));
     }
 
     for dir in earlier {
@@ -654,6 +667,22 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
                     }
                     Err(e) => ctx.log(Level::Error, format!("{}: {}", task.label, e)),
                 }
+            }
+        }
+    }
+    let key = |p: &Path| p.to_string_lossy().to_lowercase();
+    if !spec.no_repeats.is_empty() {
+        let others: HashSet<String> = jobs.iter().filter(|j| !spec.no_repeats.contains(&j.label_idx)).map(|j| key(&j.src)).collect();
+        jobs.retain(|j| !spec.no_repeats.contains(&j.label_idx) || !others.contains(&key(&j.src)));
+    }
+    if !spec.not_chosen.is_empty() && !ctx.cancelled() {
+        let copied: HashSet<String> = jobs.iter().map(|j| key(&j.src)).collect();
+        for (user, dir, how) in &spec.not_chosen {
+            let mut files = Vec::new();
+            walk(dir, Path::new(""), &spec, false, &None, &mut files, &ctx.cancel);
+            files.retain(|(src, rel, _)| !copied.contains(&key(src)) && !is_folder_marker(rel));
+            if let Some((_, example, _)) = files.first() {
+                ctx.log(Level::Warning, format!("{}: {} file(s) in \"{}\" are not in this {} (for example \"{}\"). {}", user, files.len(), dir.display(), spec.mode.log_prefix().to_lowercase(), example.display(), how));
             }
         }
     }
@@ -744,12 +773,12 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
             Report::InstalledSoftware => {
                 ctx.log(Level::Info, "Exporting installed software list");
                 system::installed_software_csv().map(|csv| {
-                    report_html("Installed software", &["Name", "Version", "Publisher", "Installed on"], &csv, Some(3))
+                    report_html(&spec.pc, "Installed software", &["Name", "Version", "Publisher", "Installed on"], &csv, Some(3))
                 })
             }
             Report::Printers => {
                 ctx.log(Level::Info, "Exporting printers list");
-                system::printers_csv().map(|csv| report_html("Printers", &["Name", "Driver", "Port", "Network", "Shared"], &csv, None))
+                system::printers_csv().map(|csv| report_html(&spec.pc, "Printers", &["Name", "Driver", "Port", "Network", "Shared"], &csv, None))
             }
         };
         match result {
@@ -775,7 +804,7 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
         ctx.log(Level::Info, "Reading the old drive's installed software list");
         match system::installed_software_csv_offline(hive, user_hives) {
             Ok(csv) => {
-                let html = report_html("Installed software (old PC)", &["Name", "Version", "Publisher", "Installed on"], &csv, Some(3));
+                let html = report_html(&spec.pc, "Installed software (old PC)", &["Name", "Version", "Publisher", "Installed on"], &csv, Some(3));
                 if let Some(parent) = target.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
@@ -792,6 +821,18 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
     for (_, made) in ctx.snapshots.drain() {
         if let Ok((id, _)) = made {
             system::vss_delete(&id);
+        }
+    }
+
+    // Folders with nothing in them (or only with files left out) are part of the layout too.
+    for (ti, task) in spec.tasks.iter().enumerate() {
+        if let Source::Dir { path, patterns: None, browser: false, flat: false } = &task.source {
+            let elsewhere: Vec<&Path> = if spec.no_repeats.contains(&ti) {
+                spec.tasks.iter().filter_map(|t| match &t.source { Source::Dir { path: p, .. } if p != path => Some(p.as_path()), _ => None }).collect()
+            } else {
+                Vec::new()
+            };
+            copy_folders(path, &task.target, &spec, &elsewhere, &ctx.cancel);
         }
     }
 
@@ -951,7 +992,7 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
             } else {
                 "finished"
             };
-            let subject = format!("SafeHarbor {} on {} {}", spec.mode.log_prefix().to_lowercase(), system::computer_name(), state);
+            let subject = format!("SafeHarbor {} on {} {}", spec.mode.log_prefix().to_lowercase(), spec.pc.name, state);
             match system::send_mail(mail, &subject, &log_html(&spec, &ctx.html, started)) {
                 Ok(()) => ctx.log(Level::Ok, format!("Log emailed to {}", mail.to.trim())),
                 Err(e) => ctx.log(Level::Warning, format!("Could not email the log ({})", e)),
@@ -1202,6 +1243,8 @@ fn skip(ctx: &mut Ctx, job: &FileJob, label: &str) {
 pub fn retry_spec(previous: &JobSpec, failed: &[(String, PathBuf, PathBuf)]) -> JobSpec {
     JobSpec {
         tasks: failed.iter().map(|(label, src, dst)| Task { label: label.clone(), source: Source::File(src.clone()), target: dst.clone() }).collect(),
+        no_repeats: vec![],
+        not_chosen: vec![],
         exclude_files: vec![],
         exclude_dirs: vec![],
         on_exists: OnExists::Overwrite,
@@ -1519,6 +1562,29 @@ fn copy_stream(src: &Path, dst: &Path, abort: &AtomicBool, progress: impl Fn(u64
     Ok(true)
 }
 
+/// Make the folders `src` has in `dst`, except excluded ones and those in `elsewhere` (copied to
+/// their own place).
+fn copy_folders(src: &Path, dst: &Path, spec: &JobSpec, elsewhere: &[&Path], cancel: &AtomicBool) {
+    if cancel.load(Ordering::Relaxed) || elsewhere.iter().any(|e| path_within(src, e)) {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(src) else { return };
+    if !dst.is_dir() {
+        let _ = fs::create_dir_all(dst);
+    }
+    for e in rd.flatten() {
+        if e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) && !is_excluded_dir(&e.path(), spec, false) {
+            copy_folders(&e.path(), &dst.join(e.file_name()), spec, elsewhere, cancel);
+        }
+    }
+}
+
+/// Files Windows and OneDrive keep in a folder for themselves: desktop.ini and `.<GUID>`.
+fn is_folder_marker(file: &Path) -> bool {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    name.eq_ignore_ascii_case("desktop.ini") || (name.len() == 37 && name.starts_with('.') && name.matches('-').count() == 4)
+}
+
 fn copy_folder_dates(src: &Path, dst: &Path) {
     let Ok(rd) = fs::read_dir(src) else { return };
     for e in rd.flatten() {
@@ -1574,12 +1640,13 @@ fn parse_csv(text: &str) -> Vec<Vec<String>> {
 /// A report (installed software, printers) as a web page: a styled table with a search box.
 /// The first CSV row (PowerShell's column names) is replaced by `headers`. `date_col` holds
 /// dates written as yyyymmdd, shown as yyyy-mm-dd.
-fn report_html(title: &str, headers: &[&str], csv: &str, date_col: Option<usize>) -> String {
+fn report_html(pc: &PcInfo, title: &str, headers: &[&str], csv: &str, date_col: Option<usize>) -> String {
     let mut rows = parse_csv(csv);
     if !rows.is_empty() {
         rows.remove(0);
     }
-    let computer = html_escape(&system::computer_name());
+    let computer = html_escape(&pc.name);
+    let details = if pc.details().is_empty() { String::new() } else { format!("<div class=\"meta\">{}</div>", html_escape(&pc.details())) };
     let date = chrono::Local::now().format("%Y-%m-%d %H:%M");
     let mut h = String::new();
     h.push_str("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
@@ -1603,10 +1670,11 @@ fn report_html(title: &str, headers: &[&str], csv: &str, date_col: Option<usize>
          </style></head><body>",
     );
     h.push_str(&format!(
-        "<header><h1>{}</h1><div class=\"meta\">{} &middot; {} &middot; saved by SafeHarbor</div></header><main><div class=\"card\">",
+        "<header><h1>{}</h1><div class=\"meta\">{} &middot; {} &middot; saved by SafeHarbor</div>{}</header><main><div class=\"card\">",
         html_escape(title),
         computer,
-        date
+        date,
+        details
     ));
     h.push_str("<input id=\"q\" type=\"search\" placeholder=\"Search...\" oninput=\"f()\"><table><thead><tr>");
     for c in headers {
@@ -1629,7 +1697,8 @@ fn report_html(title: &str, headers: &[&str], csv: &str, date_col: Option<usize>
     // <script type="application/json" id="safeharbor-data">{"report":..., "computer":..., "columns":[...], "rows":[[...]]}</script>
     let data = serde_json::json!({
         "report": title,
-        "computer": system::computer_name(),
+        "computer": pc.name,
+        "pc": pc.details(),
         "date": date.to_string(),
         "columns": headers,
         "rows": rows.iter().map(|r| (0..headers.len()).map(|i| r.get(i).cloned().unwrap_or_default()).collect::<Vec<_>>()).collect::<Vec<_>>(),
@@ -1675,7 +1744,7 @@ fn log_html(spec: &JobSpec, lines: &[LogLine], started: chrono::DateTime<chrono:
     body.push_str("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>");
     body.push_str(&format!("{} log</title>", spec.mode.log_prefix()));
     body.push_str("<style>body{font-family:Segoe UI,Arial,sans-serif;background:#1C6E8C;color:#1B2B34;margin:0}h1{background:linear-gradient(#0E3A5C,#1C6E8C);color:#fff;margin:0;padding:12px 16px;font-weight:400}table{border-collapse:collapse;width:100%;background:#fff}td{padding:3px 8px;border-bottom:1px solid #C9D3D8;font-size:14px;vertical-align:top}.Title td{background:#93C3D4;font-weight:600}.Warning td{color:#B57A12}.Error td{color:#C03A3A;font-weight:600}.Ok td{color:#128679}</style></head><body>");
-    body.push_str(&format!("<h1>{} log - {} - {}</h1><table>", spec.mode.log_prefix(), html_escape(&system::computer_name()), started.format("%Y/%m/%d %H:%M")));
+    body.push_str(&format!("<h1>{} log - {} - {}</h1><table>", spec.mode.log_prefix(), html_escape(&spec.pc.name), started.format("%Y/%m/%d %H:%M")));
     for l in lines {
         body.push_str(&format!("<tr class=\"{:?}\"><td>{}</td><td>{}</td></tr>", l.level, l.time, html_escape(&l.text)));
     }
@@ -1710,6 +1779,9 @@ mod tests {
             mode: Mode::Backup,
             tasks: vec![Task { label: "t".into(), source: Source::Dir { path: src.clone(), patterns: None, browser: false, flat: false }, target: dst.clone() }],
             exclude_files: vec!["*.tmp".into()],
+            no_repeats: vec![],
+            not_chosen: vec![],
+            pc: PcInfo::default(),
             exclude_dirs: vec![],
             skip_browser_cache: false,
             on_exists: OnExists::KeepBoth,
@@ -1768,6 +1840,9 @@ mod tests {
             mode,
             tasks: vec![Task { label: "t".into(), source: Source::Dir { path: src.to_path_buf(), patterns: None, browser: false, flat: false }, target: dst.to_path_buf() }],
             exclude_files: vec![],
+            no_repeats: vec![],
+            not_chosen: vec![],
+            pc: PcInfo::default(),
             exclude_dirs: vec![],
             skip_browser_cache: false,
             on_exists: OnExists::Overwrite,
@@ -1793,6 +1868,34 @@ mod tests {
             event_log: false,
             email: None,
         }
+    }
+
+    /// A OneDrive folder next to the Desktop it holds: nothing twice, empty folders kept. When it
+    /// isn't chosen, its other files get a warning.
+    #[test]
+    fn onedrive_beside_its_personal_folders() {
+        let base = std::env::temp_dir().join(format!("sh_onedrive_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (one, out) = (base.join("OneDrive"), base.join("out"));
+        for d in ["Desktop/Empty", "Attachments", "Nothing/Here"] {
+            fs::create_dir_all(one.join(d)).unwrap();
+        }
+        for f in ["Desktop/a.txt", "Attachments/b.txt", "desktop.ini", ".849C9593-D756-4E56-8D6E-42412F2A707B"] {
+            fs::write(one.join(f), "x").unwrap();
+        }
+        let mut spec = spec_for(Mode::Backup, &one.join("Desktop"), &out.join("Desktop"));
+        spec.not_chosen = vec![("Sam".into(), one.clone(), "Tick it.".into())];
+        let warned = |p: &Progress| p.log.iter().filter(|l| l.level == Level::Warning && l.text.contains("Sam: 1 file(s)") && l.text.contains("b.txt")).count();
+        assert_eq!(warned(&run_to_end(spec.clone())), 1);
+        assert!(out.join("Desktop").join("Empty").is_dir());
+
+        spec.tasks.push(Task { label: "o".into(), source: Source::Dir { path: one.clone(), patterns: None, browser: false, flat: false }, target: out.join("OneDrive") });
+        spec.no_repeats = vec![1];
+        let p = run_to_end(spec);
+        assert_eq!((p.warnings, p.copied_files), (0, 4));
+        assert!(out.join("OneDrive").join("Attachments").join("b.txt").is_file() && out.join("OneDrive").join("Nothing").join("Here").is_dir());
+        assert!(!out.join("OneDrive").join("Desktop").exists());
+        let _ = fs::remove_dir_all(&base);
     }
 
     /// Copying a folder onto itself (or "moving" it there) must leave the files intact.
@@ -1966,7 +2069,7 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[2][0], "Say \"hi\", <b>");
         assert_eq!(rows[2][1], "1,2");
-        let html = report_html("Installed software", &["Name", "Version", "Publisher", "Installed on"], csv, Some(3));
+        let html = report_html(&PcInfo { name: "PC1".into(), windows: "Windows 11 Home".into(), ..Default::default() }, "Installed software", &["Name", "Version", "Publisher", "Installed on"], csv, Some(3));
         assert!(html.contains("<td>7-Zip 23.01 (x64)</td>"));
         assert!(html.contains("<td>2024-01-05</td>"));
         assert!(html.contains("Say &quot;hi&quot;, &lt;b&gt;"));

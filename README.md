@@ -11,7 +11,7 @@ Drives die. It's not an if, it's a when. Finding out you had NO copy of your pho
 Open it up and you get three choices: **Back up**, **Restore**, or **Transfer**. From there it walks you through it step by step:
 
 1. **Pick the source.** Choose the drive Windows is on and which user profile(s) you want. That drive doesn't have to be the one you're running from, so you can pull data off a drive from a dead PC.
-2. **Pick where it goes.** You can drop it into a subfolder named by the date and/or computer name (`#DATE#`, `#COMPUTERNAME#`), so backups don't pile on top of each other.
+2. **Pick where it goes.** You can drop it into a subfolder named by the date and/or computer name (`#DATE#`, `#COMPUTERNAME#`), so backups don't pile on top of each other. The name is the PC the files come from, also when you back up its drive from a rescue disk or another PC.
 3. **Tick what you want.** Everything is laid out in four tabs: User's data, Public data, Extra files and folders, and Optional items. Each item shows where it lives, so you can see what it found before you commit.
 4. **Review and launch.** You see the exact list, set your options, and hit Launch. Then you can watch it go with a live log, a progress bar, and file and size counters.
 
@@ -31,9 +31,10 @@ Open it up and you get three choices: **Back up**, **Restore**, or **Transfer**.
   - Game saves: My Games, Minecraft
   - Media tools: OBS, Audacity, VLC
   - Lively Wallpaper: your wallpaper library, settings, and which wallpaper is on which screen (Store and installer versions). Lively itself has to be installed on the new PC
-- **Cloud folders:** OneDrive, Dropbox, Google Drive, iCloud, MEGAsync
+- **Cloud folders:** OneDrive, Dropbox, Google Drive, iCloud, MEGAsync. OneDrive isn't ticked for you (except on a rescue disk), but if it holds files your backup leaves out, the log warns you
+- **Added fonts:** the ones that didn't come with Windows. They're added back to Windows when you restore
 - **Printers:** with their drivers and settings, on every edition of Windows including Home (run SafeHarbor as administrator). USB printers and ones Windows found by itself need connecting again; their driver is put back
-- **Public / shared data:** plus a list of installed software and printers, so you know what to reinstall
+- **Public / shared data:** plus a list of installed software and printers, so you know what to reinstall, with the PC's model, serial number and Windows version
 - **Extra files and folders:** anything else you want to throw in
 
 ### The stuff people always forget
