@@ -64,8 +64,10 @@ impl PcInfo {
         let mut h = Hive::open(system)?;
         let control = format!(r"ControlSet{:03}\Control", h.number("Select", "Current").unwrap_or(1));
         let name = h.text(&format!(r"{control}\ComputerName\ComputerName"), "ComputerName")?;
+        // Windows can leave the first of these out of the file: it's filled in at every start.
         let info = format!(r"{control}\SystemInformation");
-        let mut hardware = |v: &str| h.text(&info, v).map(real).unwrap_or_default();
+        let last = h.text("HardwareConfig", "LastConfig").map(|id| format!(r"HardwareConfig\{id}"));
+        let mut hardware = |v: &str| h.text(&info, v).or_else(|| h.text(last.as_ref()?, v)).map(real).unwrap_or_default();
         let (maker, model) = (hardware("SystemManufacturer"), hardware("SystemProductName"));
         let windows = Hive::open(&system.with_file_name("SOFTWARE")).map(|mut s| windows_name(|v| s.text(r"Microsoft\Windows NT\CurrentVersion", v))).unwrap_or_default();
         // The serial number is only in the PC's own firmware: that's the same PC on a rescue disk,
@@ -148,7 +150,8 @@ mod tests {
             crate::hive::testing::hive(&[
                 (&format!(r"{control}\ComputerName\ComputerName"), "ComputerName", "FRONT-DESK"),
                 (&format!(r"{control}\SystemInformation"), "SystemManufacturer", "HP"),
-                (&format!(r"{control}\SystemInformation"), "SystemProductName", "HP Laptop 17"),
+                ("HardwareConfig", "LastConfig", "{1}"),
+                (r"HardwareConfig\{1}", "SystemProductName", "HP Laptop 17"),
             ]),
         )
         .unwrap();
