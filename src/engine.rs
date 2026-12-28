@@ -9,6 +9,7 @@
 use crate::cloud;
 use crate::items::{self, Gen, Report};
 use crate::lively::{self, Moved};
+use crate::old_windows::OldWindows;
 use crate::pc::PcInfo;
 use crate::system;
 use serde::{Deserialize, Serialize};
@@ -122,9 +123,10 @@ pub enum Source {
     Report(Report),
     /// Data gathered from this machine into a staging folder, then copied like a folder.
     Generated(Gen),
-    /// The installed-software page of another Windows (a drive from the old PC), read from its
-    /// registry files. `target` is the page to write.
-    OfflineSoftware { software_hive: PathBuf, user_hives: Vec<PathBuf> },
+    /// The same two, read from the registry files of a Windows that isn't running (on a PC
+    /// started from a rescue disk, or a drive from the old PC).
+    OldReport(Report, OldWindows),
+    OldGenerated(Gen, OldWindows),
 }
 
 #[derive(Clone, Debug)]
@@ -637,7 +639,7 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
     ctx.log(Level::Info, "Listing files to copy");
     let mut jobs: Vec<FileJob> = Vec::new();
     let mut reports: Vec<(usize, Report, PathBuf)> = Vec::new();
-    let mut offline_lists: Vec<(usize, PathBuf, Vec<PathBuf>, PathBuf)> = Vec::new();
+    let mut offline_lists: Vec<(usize, Report, OldWindows, PathBuf)> = Vec::new();
     let mut purge_roots: Vec<(PathBuf, usize)> = Vec::new();
     // Where unreadable source folders go: what an earlier backup saved there must survive a purge.
     let mut keep_in_purge: Vec<PathBuf> = Vec::new();
@@ -678,7 +680,24 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
                 _ => ctx.log(Level::Warning, format!("{}: Not found \"{}\"", task.label, path.display())),
             },
             Source::Report(r) => reports.push((ti, *r, task.target.clone())),
-            Source::OfflineSoftware { software_hive, user_hives } => offline_lists.push((ti, software_hive.clone(), user_hives.clone(), task.target.clone())),
+            Source::OldReport(r, old) => offline_lists.push((ti, *r, old.clone(), task.target.clone())),
+            Source::OldGenerated(g, old) => {
+                ctx.log(Level::Info, format!("{}: reading from \"{}\"", task.label, old.dir.display()));
+                match old.gather(*g) {
+                    Ok(found) => {
+                        for (from, to) in std::iter::once((&found.staging, task.target.clone())).chain(found.folders.iter().map(|(f, t)| (f, task.target.join(t)))) {
+                            let mut files = Vec::new();
+                            walk(from, Path::new(""), &spec, Junk::None, &None, &mut files, &ctx.cancel);
+                            for (src, rel, size) in files {
+                                jobs.push(FileJob { src, dst: to.join(&rel), size, label_idx: ti, last_use: true });
+                            }
+                            dir_pairs.push((from.clone(), to));
+                        }
+                        staging_dirs.push(found.staging);
+                    }
+                    Err(e) => ctx.log(Level::Error, format!("{}: {}", task.label, e)),
+                }
+            }
             Source::Generated(g) => {
                 ctx.log(Level::Info, format!("{}: gathering from this machine", task.label));
                 match system::gather(*g) {
@@ -708,7 +727,7 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
         let copied: HashSet<String> = jobs.iter().map(|j| key(&j.src)).collect();
         for (user, dir, how) in &spec.not_chosen {
             let mut files = Vec::new();
-            walk(dir, Path::new(""), &spec, false, &None, &mut files, &ctx.cancel);
+            walk(dir, Path::new(""), &spec, Junk::None, &None, &mut files, &ctx.cancel);
             files.retain(|(src, rel, _)| !copied.contains(&key(src)) && !is_folder_marker(rel));
             if let Some((_, example, _)) = files.first() {
                 ctx.log(Level::Warning, format!("{}: {} file(s) in \"{}\" are not in this {} (for example \"{}\"). {}", user, files.len(), dir.display(), spec.mode.log_prefix().to_lowercase(), example.display(), how));
@@ -824,16 +843,25 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
         }
     }
 
-    // The old PC's installed programs (transfer from another drive).
-    for (ti, hive, user_hives, target) in &offline_lists {
+    // The lists of a Windows that isn't running.
+    for (ti, r, old, target) in &offline_lists {
         if ctx.cancelled() {
             break;
         }
         let label = &spec.tasks[*ti].label;
-        ctx.log(Level::Info, "Reading the old drive's installed software list");
-        match system::installed_software_csv_offline(hive, user_hives) {
-            Ok(csv) => {
-                let html = report_html(&spec.pc, "Installed software (old PC)", &["Name", "Version", "Publisher", "Installed on"], &csv, Some(3));
+        let page = match r {
+            Report::InstalledSoftware => {
+                ctx.log(Level::Info, "Reading the old drive's installed software list");
+                system::installed_software_csv_offline(&old.software_hive(), &old.user_hives)
+                    .map(|csv| report_html(&spec.pc, "Installed software (old PC)", &["Name", "Version", "Publisher", "Installed on"], &csv, Some(3)))
+            }
+            Report::Printers => {
+                ctx.log(Level::Info, "Reading the old drive's printers list");
+                old.printers_csv().map(|csv| report_html(&spec.pc, "Printers (old PC)", &["Name", "Driver", "Port", "Network", "Shared"], &csv, None))
+            }
+        };
+        match page {
+            Ok(html) => {
                 if let Some(parent) = target.parent() {
                     let _ = fs::create_dir_all(parent);
                 }

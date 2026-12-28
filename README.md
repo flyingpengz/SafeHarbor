@@ -76,7 +76,9 @@ Your browser or antivirus might also give it a side-eye on download. SafeHarbor 
 
 If a PC won't start, you can run SafeHarbor from Hiren's BootCD PE or another Windows PE disk. Put `safeharbor.exe` on a USB stick, boot the rescue disk and run it. It needs no graphics driver there.
 
-It looks for the Windows installed on the PC's own drives and uses that one, not the rescue disk's. For a restore or transfer you can pick which drive to copy to, next to "To user on drive". Things that only work from inside a running Windows (saved passwords, Wi-Fi keys, printers, new accounts, scheduled backups) aren't available there. Save your backup to a real drive: the rescue disk's `X:` drive is only memory and is wiped when you restart.
+It looks for the Windows installed on the PC's own drives and uses that one, not the rescue disk's. For a restore or transfer you can pick which drive to copy to, next to "To user on drive". Things that only work from inside a running Windows (saved passwords, Wi-Fi keys, new accounts, scheduled backups) aren't available there. Save your backup to a real drive: the rescue disk's `X:` drive is only memory and is wiped when you restart.
+
+The PC's printers (with their drivers), its installed software list and its Windows product key are read straight from the drive. The same goes for a drive you've taken out of another PC, when SafeHarbor runs as administrator. Printing preferences like paper size aren't included that way. Many newer PCs have no real key to find, because their licence is tied to the hardware or a Microsoft account.
 
 OneDrive files that were downloaded to the PC are copied like any other. Files that are only online (the ones with a cloud icon) have nothing on the drive to copy: SafeHarbor lists them as not copied, and you get them by signing in to OneDrive.
 

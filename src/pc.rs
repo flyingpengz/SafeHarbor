@@ -52,7 +52,10 @@ impl PcInfo {
         if let Some((_, _, pc)) = last.as_ref().filter(|(f, t, _)| *f == file && *t == changed) {
             return pc.clone();
         }
-        let pc = Self::read(&file);
+        // The printer and Windows key items make Windows open the file for a moment, which touches
+        // its date and keeps it from being read: what was read before still holds.
+        let pc = Self::read(&file).or_else(|| last.take().filter(|(f, ..)| *f == file)?.2);
+        pc.as_ref()?;
         *last = Some((file, changed, pc.clone()));
         pc
     }

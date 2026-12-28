@@ -22,6 +22,7 @@ mod items;
 mod jobs;
 mod lively;
 mod mozilla;
+mod old_windows;
 mod pages;
 mod pc;
 mod settings;
