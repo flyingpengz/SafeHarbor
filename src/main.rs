@@ -19,6 +19,7 @@ mod items;
 mod jobs;
 mod lively;
 mod mozilla;
+mod old_windows;
 mod pages;
 mod settings;
 #[cfg(any(windows, test))]

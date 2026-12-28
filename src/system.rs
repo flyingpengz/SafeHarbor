@@ -8,7 +8,7 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-fn hidden(cmd: &mut Command) -> &mut Command {
+pub fn hidden(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -430,7 +430,7 @@ fn save_printers(dir: &Path) -> Result<(), String> {
 }
 
 /// Put back the printers `save_printers` saved.
-fn restore_printers(dir: &Path) -> Result<String, String> {
+pub fn restore_printers(dir: &Path) -> Result<String, String> {
     printer_summary(&printer_script(include_str!("printers_restore.ps1"), dir).map_err(|e| format!("Printers: {e}"))?)
 }
 
@@ -474,7 +474,7 @@ fn printer_summary(text: &str) -> Result<String, String> {
 }
 
 /// The last few lines a command printed (for the log when it fails).
-fn output_tail(out: &std::process::Output) -> String {
+pub fn output_tail(out: &std::process::Output) -> String {
     let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     let lines: Vec<&str> = text.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
     lines[lines.len().saturating_sub(3)..].join(" / ")
@@ -691,7 +691,7 @@ pub fn staging_root() -> PathBuf {
 }
 
 /// A fresh, empty staging folder for a gathered item, under the temp folder.
-fn staging(name: &str) -> Result<PathBuf, String> {
+pub fn staging(name: &str) -> Result<PathBuf, String> {
     let dir = staging_root().join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;

@@ -4,6 +4,7 @@
 use crate::engine::{self, AfterJob, BackupIndex, IndexEntry, JobHandle, JobSpec, Mode, OnExists, Source, Task};
 use crate::items::{self, Category, ItemDef, Kind, Scope, CATALOG};
 use crate::lively::{self, Moved};
+use crate::old_windows::OldWindows;
 use crate::settings::Settings;
 use crate::system;
 use std::collections::HashMap;
@@ -401,10 +402,7 @@ impl App {
     pub fn item_found(&mut self, user: &str, item: &'static ItemDef) -> bool {
         if let Kind::Generated(_) = item.kind {
             match self.mode {
-                // Printers: the whole PC's, from the running Windows, and only as administrator.
-                Mode::Backup if item.scope == Scope::Public => return self.is_admin && self.source_is_running(),
-                // Gathered from the running Windows for the signed-in user only.
-                Mode::Backup => return self.can_gather(user),
+                Mode::Backup => return self.can_save_generated(user, item),
                 // In a restore it's found when the backup has it (checked below).
                 Mode::Restore => {}
                 Mode::Transfer => return false,
@@ -412,14 +410,13 @@ impl App {
         }
         if let Kind::Report(r) = item.kind {
             match self.mode {
-                // On a rescue disk the running Windows isn't the one being backed up: its programs
-                // are read from the drive, and its printers can't be listed.
-                Mode::Backup if system::is_winpe() => return r == items::Report::InstalledSoftware && self.can_read_old_software(),
+                // Another Windows (all there is on a rescue disk): read from its registry files.
+                Mode::Backup if !self.source_is_running() => return self.can_read_old_windows(),
                 Mode::Backup => return true,
                 // In a restore it's found when the backup has the list (checked below).
                 Mode::Restore => {}
                 // A transfer from another drive can read that Windows' program list (as administrator).
-                Mode::Transfer => return r == items::Report::InstalledSoftware && self.can_read_old_software(),
+                Mode::Transfer => return r == items::Report::InstalledSoftware && self.can_read_old_windows(),
             }
         }
         let text = self.path_text(user, item);
@@ -430,19 +427,33 @@ impl App {
         items::split_patterns(&text).iter().any(|p| Path::new(p).exists())
     }
 
+    /// The Windows on the source drive when it isn't the one running, with these users' settings.
+    fn old_windows(&self, users: &[String]) -> OldWindows {
+        let user_hives = users.iter().map(|u| PathBuf::from(system::profile_root(&self.source_drive, u)).join("NTUSER.DAT")).collect();
+        OldWindows { dir: PathBuf::from(&self.windows_dir), user_hives }
+    }
+
+    fn can_read_old_windows(&self) -> bool {
+        self.is_admin && !self.source_is_running() && self.old_windows(&[]).software_hive().is_file()
+    }
+
     /// Generated items (keys, Wi-Fi, icon layout...) read the running Windows as the signed-in
     /// person, so they only make sense for that user, backing up this same Windows install.
-    /// The old Windows' registry file with its program list, for a transfer from another drive.
-    fn old_software_hive(&self) -> PathBuf {
-        PathBuf::from(&self.windows_dir).join("System32").join("config").join("SOFTWARE")
-    }
-
-    fn can_read_old_software(&self) -> bool {
-        self.is_admin && !self.source_is_running() && self.old_software_hive().is_file()
-    }
-
     pub fn can_gather(&self, user: &str) -> bool {
         user.eq_ignore_ascii_case(&system::current_user()) && self.source_is_running()
+    }
+
+    /// Can a backup save this generated item for this user ("" for public items)?
+    pub fn can_save_generated(&self, user: &str, item: &ItemDef) -> bool {
+        match item.kind {
+            // Another Windows (all there is on a rescue disk): what its registry files have.
+            Kind::Generated(g) if !self.source_is_running() => OldWindows::can_gather(g) && self.can_read_old_windows(),
+            // Printers: the whole PC's, and only as administrator.
+            Kind::Generated(_) if item.scope == Scope::Public => self.is_admin,
+            // Gathered from the running Windows for the signed-in user only.
+            Kind::Generated(_) => self.can_gather(user),
+            _ => false,
+        }
     }
 
     pub fn init_checks(&mut self) {
@@ -719,11 +730,12 @@ impl App {
                     let profile = system::profile_root(&self.source_drive, user);
                     for item in &user_items {
                         if let Kind::Generated(g) = item.kind {
-                            if !self.can_gather(user) {
+                            if !self.can_save_generated(user, item) {
                                 continue;
                             }
+                            let source = if self.source_is_running() { Source::Generated(g) } else { Source::OldGenerated(g, self.old_windows(&[])) };
                             let stored = PathBuf::from(user).join(item.id);
-                            tasks.push(Task { label: format!("{} - {}", user, item.label), source: Source::Generated(g), target: backup_root.join(&stored) });
+                            tasks.push(Task { label: format!("{} - {}", user, item.label), source, target: backup_root.join(&stored) });
                             entries.push(IndexEntry { user: Some(user.clone()), item: item.id.to_string(), template: format!("{{P}}{}", item.id), stored: stored.to_string_lossy().to_string(), is_file: false, extra: None });
                             continue;
                         }
@@ -764,12 +776,15 @@ impl App {
                 }
                 for item in &public_items {
                     if let Kind::Generated(g) = item.kind {
-                        // Printers: saved from the running Windows (not from another PC's drive).
-                        if !self.source_is_running() {
+                        let source = if self.source_is_running() {
+                            Source::Generated(g)
+                        } else if self.can_save_generated("", item) {
+                            Source::OldGenerated(g, self.old_windows(&users))
+                        } else {
                             continue;
-                        }
+                        };
                         let stored = PathBuf::from("Public").join(item.id);
-                        tasks.push(Task { label: item.label.to_string(), source: Source::Generated(g), target: backup_root.join(&stored) });
+                        tasks.push(Task { label: item.label.to_string(), source, target: backup_root.join(&stored) });
                         entries.push(IndexEntry {
                             user: None,
                             item: item.id.to_string(),
@@ -786,14 +801,12 @@ impl App {
                             items::Report::Printers => format!("PrintersList_{}.htm", date),
                         };
                         let stored = PathBuf::from("Public").join("Reports").join(&name);
-                        let source = if system::is_winpe() {
-                            if r != items::Report::InstalledSoftware || !self.can_read_old_software() {
-                                continue;
-                            }
-                            let user_hives = users.iter().map(|u| PathBuf::from(system::profile_root(&self.source_drive, u)).join("NTUSER.DAT")).collect();
-                            Source::OfflineSoftware { software_hive: self.old_software_hive(), user_hives }
-                        } else {
+                        let source = if self.source_is_running() {
                             Source::Report(r)
+                        } else if self.can_read_old_windows() {
+                            Source::OldReport(r, self.old_windows(&users))
+                        } else {
+                            continue;
                         };
                         tasks.push(Task { label: item.label.to_string(), source, target: backup_root.join(&stored) });
                         entries.push(IndexEntry { user: None, item: item.id.to_string(), template: format!("{{D}}Users\\Public\\Desktop\\{}", name), stored: stored.to_string_lossy().to_string(), is_file: true, extra: None });
@@ -1004,15 +1017,11 @@ impl App {
                     for item in &public_items {
                         if let Kind::Report(r) = item.kind {
                             // The old PC's programs, as a page on this PC's Public Desktop.
-                            if r == items::Report::InstalledSoftware && self.can_read_old_software() {
-                                let user_hives = self
-                                    .links
-                                    .iter()
-                                    .map(|(s, _)| PathBuf::from(system::profile_root(&self.source_drive, s)).join("NTUSER.DAT"))
-                                    .collect();
+                            if r == items::Report::InstalledSoftware && self.can_read_old_windows() {
+                                let old_users: Vec<String> = self.links.iter().map(|(s, _)| s.clone()).collect();
                                 tasks.push(Task {
                                     label: item.label.to_string(),
-                                    source: Source::OfflineSoftware { software_hive: self.old_software_hive(), user_hives },
+                                    source: Source::OldReport(r, self.old_windows(&old_users)),
                                     target: PathBuf::from(items::resolve(&format!("{{D}}Users\\Public\\Desktop\\InstalledSoftwareList_{}.htm", date), "", &self.system_drive)),
                                 });
                             }
