@@ -5,6 +5,7 @@ use crate::engine::{self, AfterJob, BackupIndex, IndexEntry, JobHandle, JobSpec,
 use crate::fonts;
 use crate::items::{self, Category, ItemDef, Junk, Kind, Scope, CATALOG};
 use crate::lively::{self, Moved};
+use crate::programs::{self, InUse, Running};
 use crate::old_windows::OldWindows;
 use crate::pc::PcInfo;
 use crate::settings::Settings;
@@ -57,8 +58,21 @@ pub enum Modal {
     Schedule,
     /// Restore / transfer: make a new local account on this PC to copy into.
     NewUser,
+    /// Restore / transfer: open programs that use the files, to close first.
+    ClosePrograms(Box<ClosePrograms>),
     /// New release found on GitHub: install it or not.
     Update,
+}
+
+/// A job that waits until the programs using its files are closed.
+pub struct ClosePrograms {
+    pub spec: JobSpec,
+    /// It's for the files that failed last time.
+    pub retry: bool,
+    pub open: Vec<Running>,
+    pub checked: std::time::Instant,
+    /// Closing was tried, and these stayed open.
+    pub stuck: Vec<Running>,
 }
 
 pub struct ScreenshotState {
@@ -560,6 +574,14 @@ impl App {
             self.modal = Some(Modal::AdminPrompt);
             return;
         }
+        if page == "programs" {
+            self.set_mode(Mode::Restore);
+            let open = [("Microsoft Edge", false), ("Google Chrome", true), ("Discord", false)].map(|(name, window)| Running { name, processes: vec![], window });
+            // Far ahead, so the made-up list isn't checked against what's really open.
+            let checked = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+            self.modal = Some(Modal::ClosePrograms(Box::new(ClosePrograms { spec: self.build_spec(), retry: false, open: open.into(), checked, stuck: Vec::new() })));
+            return;
+        }
         if page == "newuser" {
             self.set_mode(Mode::Transfer);
             self.modal = Some(Modal::NewUser);
@@ -747,6 +769,8 @@ impl App {
         // Lively Wallpaper: data to adjust once copied, and its caches to leave out.
         let mut lively_moved: Vec<Moved> = Vec::new();
         let mut lively_left_out: Vec<PathBuf> = Vec::new();
+        // What open programs could be using where it's put back.
+        let mut in_use: Vec<InUse> = Vec::new();
         let me = system::current_user();
         let mut entries = Vec::new();
         let mut no_repeats: Vec<usize> = Vec::new();
@@ -1004,6 +1028,13 @@ impl App {
                                 (vec![t], label_item.to_string())
                             }
                         };
+                        if self.restore_to_original {
+                            let used = |profile| InUse { item: entry.item.clone(), profile };
+                            match &entry.user {
+                                Some(u) => in_use.extend(self.links.iter().filter(|(s, _)| s == u).map(|(_, t)| used(Some(system::profile_root(&self.system_drive, t).into())))),
+                                None => in_use.push(used(None)),
+                            }
+                        }
                         let src = root.join(&entry.stored);
                         for target in targets {
                             let source = if entry.is_file {
@@ -1029,6 +1060,9 @@ impl App {
                     for item in &user_items {
                         let sources = self.sources_not_covered(src_user, item, &user_items);
                         let only = sources.len() == 1;
+                        if !sources.is_empty() {
+                            in_use.push(InUse { item: item.id.into(), profile: Some(PathBuf::from(&dst_profile)) });
+                        }
                         for src in sources {
                             let target = if item.kind == Kind::Wallpaper {
                                 let w = PathBuf::from(items::resolve("{P}Pictures\\Wallpaper", &dst_profile, &self.system_drive))
@@ -1085,6 +1119,7 @@ impl App {
                             let tpl = item.paths.iter().find(|t| items::resolve(t, "", &self.source_drive).eq_ignore_ascii_case(&src));
                             let Some(t) = tpl else { continue };
                             let target = PathBuf::from(items::resolve(t, "", &self.system_drive));
+                            in_use.push(InUse { item: item.id.into(), profile: None });
                             if item.id == "Fonts" {
                                 apply_after.push((items::Gen::Fonts, PathBuf::from(&src)));
                             }
@@ -1107,6 +1142,8 @@ impl App {
         // On a rescue disk these would change the rescue disk's Windows, not the one restored to.
         if system::is_winpe() {
             apply_after.clear();
+            // Nor do its programs use that Windows' files.
+            in_use.clear();
         }
 
         let pc = self.pc();
@@ -1145,6 +1182,8 @@ impl App {
             apply_after,
             wallpaper_style,
             lively: lively_moved,
+            in_use,
+            close_programs: false,
             use_vss: self.settings.use_vss && self.is_admin && !system::is_winpe(),
             verify_contents: self.settings.verify_contents,
             copy_timeout: self.settings.copy_timeout_secs,
@@ -1218,9 +1257,25 @@ impl App {
         self.settings.exclude_files = self.exclude_files.clone();
         self.settings.exclude_files_on = self.exclude_files_on;
         self.settings.save();
+        self.close_programs_then_run(spec, false, ctx);
+    }
+
+    /// Start the job, or first show the open programs that have to be closed for it.
+    fn close_programs_then_run(&mut self, spec: JobSpec, retry: bool, ctx: &egui::Context) {
+        let open = programs::find(&spec.in_use);
+        if open.is_empty() {
+            self.run_job(spec, retry, ctx);
+        } else {
+            self.modal = Some(Modal::ClosePrograms(Box::new(ClosePrograms { spec, retry, open, checked: std::time::Instant::now(), stuck: Vec::new() })));
+        }
+    }
+
+    pub fn run_job(&mut self, spec: JobSpec, retry: bool, ctx: &egui::Context) {
+        if !retry {
+            self.last_spec = Some(spec.clone());
+            self.passwords_prompted = false;
+        }
         let c = ctx.clone();
-        self.last_spec = Some(spec.clone());
-        self.passwords_prompted = false;
         self.job = Some(engine::start(spec, move || c.request_repaint()));
         self.apply_to_all = false;
         self.screen = Screen::Job;
@@ -1283,9 +1338,7 @@ impl App {
             return;
         }
         let spec = engine::retry_spec(prev, &failed);
-        let c = ctx.clone();
-        self.job = Some(engine::start(spec, move || c.request_repaint()));
-        self.apply_to_all = false;
+        self.close_programs_then_run(spec, true, ctx);
     }
 }
 

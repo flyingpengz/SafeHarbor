@@ -50,6 +50,7 @@ It only ever reads your own machine, and it never sends any of it anywhere. It j
 - **Purge old files** on the destination so your backup drive doesn't fill up with stuff you deleted ages ago
 - **Show total size before copy**, so you know if it'll actually fit
 - **When it's done:** do nothing, play a sound, quit, or shut the computer down (great for big jobs you run overnight)
+- **Open programs:** before a restore or transfer, SafeHarbor lists the open programs that are using the files (Edge likes to hide in the background) and can force close them for you
 - If a file fails to copy, it tries again once before giving up and moving on, so one bad file doesn't kill the whole job
 
 Every run saves an **HTML log**, so you can see exactly what got copied, what got skipped, and what failed.

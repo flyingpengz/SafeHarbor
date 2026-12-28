@@ -26,6 +26,7 @@ mod mozilla;
 mod old_windows;
 mod pages;
 mod pc;
+mod programs;
 mod settings;
 #[cfg(any(windows, test))]
 mod soft;

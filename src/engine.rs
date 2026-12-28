@@ -9,6 +9,7 @@
 use crate::cloud;
 use crate::items::{self, Gen, Report};
 use crate::lively::{self, Moved};
+use crate::programs::{self, InUse};
 use crate::old_windows::OldWindows;
 use crate::pc::PcInfo;
 use crate::system;
@@ -254,6 +255,10 @@ pub struct JobSpec {
     pub wallpaper_style: Option<(String, String)>,
     /// Restore/transfer: Lively Wallpaper data to adjust to this PC once it's copied.
     pub lively: Vec<Moved>,
+    /// Restore/transfer: what's put back that an open program could be using.
+    pub in_use: Vec<InUse>,
+    /// The person agreed to those programs being closed.
+    pub close_programs: bool,
     /// Copy files in use from a Volume Shadow Copy snapshot.
     pub use_vss: bool,
     /// Compare every copy with its original byte for byte.
@@ -408,6 +413,8 @@ struct Ctx {
     online_only: bool,
     /// Snapshots made for files in use, per drive ("c:\"): (ID, device), or why there's none.
     snapshots: HashMap<String, Result<(String, String), String>>,
+    /// Times a program that came back was closed again.
+    closed_again: u32,
     /// Numbers the temporary names of watched copies, so a stuck copy never touches a newer one.
     part_counter: u64,
 }
@@ -477,6 +484,7 @@ pub fn start(spec: JobSpec, repaint: impl Fn() + Send + 'static) -> JobHandle {
         timed_out: false,
         online_only: false,
         snapshots: HashMap::new(),
+        closed_again: 0,
         part_counter: 0,
     };
     std::thread::spawn(move || run(spec, &mut ctx));
@@ -790,6 +798,11 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
     let reopen_lively = if !ctx.cancelled() && spec.lively.iter().any(|l| l.signed_in) { lively::close() } else { None };
     if reopen_lively.is_some() {
         ctx.log(Level::Info, "Lively Wallpaper was closed while its files are put back");
+    }
+
+    // Nor may the other programs. The person agreed to closing them; some may be back since.
+    if spec.close_programs && !ctx.cancelled() {
+        close_programs(&spec, ctx);
     }
 
     // 4. Copy.
@@ -1129,7 +1142,8 @@ fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists)
         return;
     }
     let mut dst = job.dst.clone();
-    if dst.exists() {
+    let replacing = dst.exists();
+    if replacing {
         let mut choice = *policy;
         if choice == OnExists::Ask {
             let answer = ctx.ask(Prompt::Exists {
@@ -1216,6 +1230,12 @@ fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists)
             ok = try_copy(spec, ctx, &from, &dst, job.size);
         }
     }
+    // Windows says "access is denied" (5) for replacing a file that's open. A program may have
+    // started again by itself; not without end, though: something else can be in the way.
+    if !ok && spec.close_programs && matches!(ctx.last_os_error, Some(5) | Some(32) | Some(33)) && ctx.closed_again < 3 && close_programs(spec, ctx) {
+        ctx.closed_again += 1;
+        ok = try_copy(spec, ctx, &from, &dst, job.size);
+    }
     let mut attempt = 0;
     while !ok && attempt < RETRIES && !ctx.cancelled() && !ctx.timed_out && !ctx.online_only {
         attempt += 1;
@@ -1237,6 +1257,9 @@ fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists)
         }
     }
     if ok {
+        if replacing && spec.mode != Mode::Backup {
+            remove_old_journals(&from, &dst);
+        }
         done(ctx, job.size);
         if moving {
             if fs::remove_file(&job.src).is_ok() {
@@ -1281,6 +1304,32 @@ fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists)
             if let Answer::Cancel = ctx.ask(Prompt::DriveLost { message: msg.to_string() }) {
                 ctx.cancel.store(true, Ordering::Relaxed);
             }
+        }
+    }
+}
+
+/// Close the programs whose files are being put back. True when any was open.
+fn close_programs(spec: &JobSpec, ctx: &mut Ctx) -> bool {
+    let open = programs::find(&spec.in_use);
+    if open.is_empty() {
+        return false;
+    }
+    let left = programs::close(&spec.in_use);
+    if left.is_empty() {
+        ctx.log(Level::Info, format!("Closed {}, so the files can be replaced", programs::names(&open)));
+    } else {
+        ctx.log(Level::Warning, format!("Could not close {}. Files in use will not be replaced", programs::names(&left)));
+    }
+    true
+}
+
+/// A program that was force closed can leave a database's journal behind. It belongs to the file
+/// that was just replaced, and opening the new one with it would damage it.
+fn remove_old_journals(src: &Path, dst: &Path) {
+    for end in ["-journal", "-wal", "-shm"] {
+        let beside = |p: &Path| PathBuf::from(format!("{}{end}", p.display()));
+        if !beside(src).exists() && beside(dst).is_file() {
+            let _ = fs::remove_file(beside(dst));
         }
     }
 }
@@ -1869,6 +1918,8 @@ mod tests {
             apply_after: vec![],
             wallpaper_style: None,
             lively: vec![],
+            in_use: vec![],
+            close_programs: false,
             use_vss: false,
             verify_contents: false,
             copy_timeout: 0,
@@ -1930,6 +1981,8 @@ mod tests {
             apply_after: vec![],
             wallpaper_style: None,
             lively: vec![],
+            in_use: vec![],
+            close_programs: false,
             use_vss: false,
             verify_contents: false,
             copy_timeout: 0,
@@ -2048,6 +2101,7 @@ mod tests {
             timed_out: false,
             online_only: false,
             snapshots: HashMap::new(),
+            closed_again: 0,
             part_counter: 0,
         }
     }
@@ -2327,6 +2381,71 @@ mod tests {
             assert!(!dst.join("stale.txt").exists());
         }
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A database put back over another one doesn't get that one's journal.
+    #[test]
+    fn old_journals_go_with_their_database() {
+        let base = temp("journal");
+        let (src, dst) = (base.join("s"), base.join("d"));
+        for (dir, name) in [(&src, "History"), (&src, "Cookies"), (&src, "Cookies-journal"), (&dst, "History"), (&dst, "History-journal"), (&dst, "History-wal"), (&dst, "Cookies"), (&dst, "Cookies-journal"), (&dst, "Other-journal")] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(name), format!("{}", dir.display())).unwrap();
+        }
+        assert_eq!(run_to_end(spec_for(Mode::Restore, &src, &dst)).failed_files, 0);
+        assert!(!dst.join("History-journal").exists() && !dst.join("History-wal").exists());
+        assert_eq!(fs::read(dst.join("Cookies-journal")).unwrap(), fs::read(src.join("Cookies-journal")).unwrap());
+        assert!(dst.join("Other-journal").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Edge's files can't be replaced while it's open, and can once it's closed. Closes this PC's Edge, so it only runs when asked for.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn edge_files_are_replaced_once_it_is_closed() {
+        let base = temp("edge");
+        let profile = PathBuf::from(std::env::var("USERPROFILE").unwrap());
+        let data = profile.join("AppData\\Local\\Microsoft\\Edge\\User Data");
+        let edge = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+        let open = || {
+            std::process::Command::new(edge).args(["--no-first-run", "about:blank"]).spawn().unwrap();
+            std::thread::sleep(Duration::from_secs(15));
+        };
+        open();
+        let src = base.join("Edge");
+        for name in ["Web Data", "History", "Top Sites", "Bookmarks"] {
+            fs::create_dir_all(src.join("Default")).unwrap();
+            fs::write(src.join("Default").join(name), "from the backup").unwrap();
+        }
+        let mut spec = spec_for(Mode::Restore, &src, &data);
+        spec.in_use = vec![InUse { item: "Edge".into(), profile: Some(profile) }];
+        let found = programs::find(&spec.in_use);
+        println!("open: {found:?}");
+        assert_eq!(found.len(), 1);
+
+        let p = run_to_end(spec.clone());
+        for l in &p.log {
+            println!("{:?} {}", l.level, l.text);
+        }
+        assert!(p.failed_files > 0 && p.log.iter().any(|l| l.text.contains("os error 5")));
+
+        // The same after "Retry failed", now closing it.
+        spec.close_programs = true;
+        let retry = retry_spec(&spec, &p.failed);
+        assert!(retry.close_programs && !retry.in_use.is_empty());
+        let p = run_to_end(retry);
+        for l in &p.log {
+            println!("{:?} {}", l.level, l.text);
+        }
+        assert_eq!((p.failed_files, p.warnings, p.errors), (0, 0, 0));
+        assert!(programs::find(&spec.in_use).is_empty());
+
+        // And a whole restore with it open again.
+        open();
+        assert_eq!(run_to_end(spec).failed_files, 0);
+        assert_eq!(fs::read_to_string(data.join("Default").join("Web Data")).unwrap(), "from the backup");
         let _ = fs::remove_dir_all(&base);
     }
 

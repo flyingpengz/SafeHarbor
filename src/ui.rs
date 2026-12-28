@@ -626,7 +626,9 @@ impl App {
         let mut prefs_save = false;
         let mut prefs_test = false;
         let is_admin = self.is_admin;
-        let own_buttons = matches!(modal, Modal::AdminPrompt | Modal::Passwords(_) | Modal::NewUser | Modal::Schedule | Modal::Preferences);
+        let mut close_and_run = false;
+        let mut run_anyway = false;
+        let own_buttons = matches!(modal, Modal::AdminPrompt | Modal::Passwords(_) | Modal::NewUser | Modal::Schedule | Modal::Preferences | Modal::ClosePrograms(_));
         let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(18)).corner_radius(CornerRadius::same(10));
         egui::Modal::new(egui::Id::unique("message")).frame(frame).show(ctx, |ui| {
             ui.set_width(if own_buttons { 520.0 } else { 460.0 });
@@ -664,6 +666,50 @@ impl App {
                         if ui.add(go).clicked() {
                             create_user = true;
                         }
+                    });
+                }
+                Modal::ClosePrograms(c) => {
+                    let what = if c.spec.mode == Mode::Transfer { "transfer" } else { "restore" };
+                    if c.open.is_empty() {
+                        ui.label(egui::RichText::new(format!("Ready to start the {what}")).font(theme::bold(19.0)));
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("The programs that were using the files are closed now.").font(font(15.5)));
+                    } else {
+                        ui.label(egui::RichText::new(format!("Close these programs before the {what}")).font(theme::bold(19.0)));
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("They're using files that will be replaced. While they're open, those files can't be copied.").font(font(15.5)));
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical().max_height(230.0).show(ui, |ui| {
+                            for p in &c.open {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(format!("  \u{2022}  {}", p.name)).font(theme::bold(16.0)));
+                                    if !p.window {
+                                        ui.label(egui::RichText::new("running in the background").font(font(14.0)).color(INK_MUTED));
+                                    }
+                                });
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("Save any open work first: force closing doesn't save it.").font(font(15.0)).color(WARN));
+                        if !c.stuck.is_empty() {
+                            ui.add_space(4.0);
+                            let help = if is_admin { "Close it by hand, or start without closing." } else { "Close it by hand, or restart SafeHarbor as administrator." };
+                            ui.label(egui::RichText::new(format!("Couldn't close {}. {help}", crate::programs::names(&c.stuck))).font(font(14.5)).color(ERR));
+                        }
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(egui::RichText::new("  Cancel  ").font(font(16.0)))).clicked() {
+                            close = true;
+                        }
+                        if !c.open.is_empty() {
+                            ui.add_space(6.0);
+                            let r = ui.add(egui::Button::new(egui::RichText::new("  Start without closing  ").font(font(16.0))));
+                            run_anyway = r.on_hover_text("Files these programs are using won't be replaced").clicked();
+                        }
+                        ui.add_space(6.0);
+                        let text = if c.open.is_empty() { "  Start  " } else { "  Force close and start  " };
+                        close_and_run = ui.add(egui::Button::new(egui::RichText::new(text).font(theme::bold(16.0)).color(Color32::WHITE)).fill(ACCENT)).clicked();
                     });
                 }
                 Modal::AdminPrompt => {
@@ -961,7 +1007,7 @@ impl App {
         }
         // Enter in the new-account box creates it (instead of closing the box).
         let is_new_user = matches!(self.modal, Some(Modal::NewUser));
-        let is_form = matches!(self.modal, Some(Modal::NewUser | Modal::Schedule | Modal::Preferences));
+        let is_form = matches!(self.modal, Some(Modal::NewUser | Modal::Schedule | Modal::Preferences | Modal::ClosePrograms(_)));
         if is_new_user && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
             create_user = true;
         }
@@ -975,6 +1021,25 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             close = true;
+        }
+        if let Some(Modal::ClosePrograms(c)) = &mut self.modal {
+            if close_and_run {
+                c.stuck = crate::programs::close(&c.spec.in_use);
+                c.open = c.stuck.clone();
+                c.checked = std::time::Instant::now();
+                c.spec.close_programs = c.open.is_empty();
+            } else if c.checked.elapsed() > std::time::Duration::from_secs(1) {
+                // The person may be closing them by hand.
+                c.open = crate::programs::find(&c.spec.in_use);
+                c.checked = std::time::Instant::now();
+            }
+            if run_anyway || c.spec.close_programs {
+                if let Some(Modal::ClosePrograms(c)) = self.modal.take() {
+                    self.run_job(c.spec, c.retry, ctx);
+                }
+                return;
+            }
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
         if let Some(d) = open_folder {
             system::open_path(&d);
