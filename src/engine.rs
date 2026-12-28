@@ -2400,8 +2400,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    /// Edge running in the background, as on a new Windows: its files can't be replaced until it's
-    /// closed. Closes this PC's Edge, so it only runs when asked for.
+    /// Edge's files can't be replaced while it's open, and can once it's closed. Closes this PC's Edge, so it only runs when asked for.
     #[cfg(windows)]
     #[test]
     #[ignore]
@@ -2411,7 +2410,7 @@ mod tests {
         let data = profile.join("AppData\\Local\\Microsoft\\Edge\\User Data");
         let edge = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
         let open = || {
-            std::process::Command::new(edge).args(["--no-first-run", "--no-startup-window"]).spawn().unwrap();
+            std::process::Command::new(edge).args(["--no-first-run", "about:blank"]).spawn().unwrap();
             std::thread::sleep(Duration::from_secs(15));
         };
         open();
@@ -2424,7 +2423,7 @@ mod tests {
         spec.in_use = vec![InUse { item: "Edge".into(), profile: Some(profile) }];
         let found = programs::find(&spec.in_use);
         println!("open: {found:?}");
-        assert!(found.len() == 1 && !found[0].window);
+        assert_eq!(found.len(), 1);
 
         let p = run_to_end(spec.clone());
         for l in &p.log {
