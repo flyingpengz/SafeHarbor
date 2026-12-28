@@ -1,0 +1,14 @@
+name: Open programs test (temporary)
+on:
+  push:
+    branches: [claude/project-thread-cvdga6]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --no-run
+      - run: cargo test
+      - run: cargo test edge_files_are_replaced -- --ignored --nocapture
