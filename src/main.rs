@@ -13,13 +13,19 @@
 //! BootCD PE always use it, and SafeHarbor restarts itself with it when the graphics card fails.
 
 mod app;
+mod cloud;
 mod creds;
 mod engine;
+mod fonts;
+mod hive;
 mod items;
 mod jobs;
 mod lively;
+mod locked;
 mod mozilla;
+mod old_windows;
 mod pages;
+mod pc;
 mod settings;
 #[cfg(any(windows, test))]
 mod soft;

@@ -11,7 +11,7 @@ Drives die. It's not an if, it's a when. Finding out you had NO copy of your pho
 Open it up and you get three choices: **Back up**, **Restore**, or **Transfer**. From there it walks you through it step by step:
 
 1. **Pick the source.** Choose the drive Windows is on and which user profile(s) you want. That drive doesn't have to be the one you're running from, so you can pull data off a drive from a dead PC.
-2. **Pick where it goes.** You can drop it into a subfolder named by the date and/or computer name (`#DATE#`, `#COMPUTERNAME#`), so backups don't pile on top of each other.
+2. **Pick where it goes.** You can drop it into a subfolder named by the date and/or computer name (`#DATE#`, `#COMPUTERNAME#`), so backups don't pile on top of each other. The name is the PC the files come from, also when you back up its drive from a rescue disk or another PC.
 3. **Tick what you want.** Everything is laid out in four tabs: User's data, Public data, Extra files and folders, and Optional items. Each item shows where it lives, so you can see what it found before you commit.
 4. **Review and launch.** You see the exact list, set your options, and hit Launch. Then you can watch it go with a live log, a progress bar, and file and size counters.
 
@@ -27,13 +27,14 @@ Open it up and you get three choices: **Back up**, **Restore**, or **Transfer**.
 - **Office:** templates, custom dictionaries, AutoCorrect, startup stuff and ribbon customizations
 - **Apps:**
   - Dev tools: VS Code, Windows Terminal, PowerShell profiles, Git/npm config, JetBrains
-  - Chat apps: Discord, Slack, Signal, Telegram, Teams, WhatsApp, Zoom
+  - Chat apps: Discord, Slack, Signal, Telegram, Teams, WhatsApp, Zoom (caches, logs, crash dumps and temp files are skipped too)
   - Game saves: My Games, Minecraft
   - Media tools: OBS, Audacity, VLC
   - Lively Wallpaper: your wallpaper library, settings, and which wallpaper is on which screen (Store and installer versions). Lively itself has to be installed on the new PC
-- **Cloud folders:** OneDrive, Dropbox, Google Drive, iCloud, MEGAsync
+- **Cloud folders:** OneDrive, Dropbox, Google Drive, iCloud, MEGAsync. OneDrive isn't ticked for you (except on a rescue disk), but if it holds files your backup leaves out, the log warns you
+- **Added fonts:** the ones that didn't come with Windows. They're added back to Windows when you restore
 - **Printers:** with their drivers and settings, on every edition of Windows including Home (run SafeHarbor as administrator). USB printers and ones Windows found by itself need connecting again; their driver is put back
-- **Public / shared data:** plus a list of installed software and printers, so you know what to reinstall
+- **Public / shared data:** plus a list of installed software and printers, so you know what to reinstall, with the PC's model, serial number and Windows version
 - **Extra files and folders:** anything else you want to throw in
 
 ### The stuff people always forget
@@ -75,7 +76,11 @@ Your browser or antivirus might also give it a side-eye on download. SafeHarbor 
 
 If a PC won't start, you can run SafeHarbor from Hiren's BootCD PE or another Windows PE disk. Put `safeharbor.exe` on a USB stick, boot the rescue disk and run it. It needs no graphics driver there.
 
-It looks for the Windows installed on the PC's own drives and uses that one, not the rescue disk's. For a restore or transfer you can pick which drive to copy to, next to "To user on drive". Things that only work from inside a running Windows (saved passwords, Wi-Fi keys, printers, new accounts, scheduled backups) aren't available there. Save your backup to a real drive: the rescue disk's `X:` drive is only memory and is wiped when you restart.
+It looks for the Windows installed on the PC's own drives and uses that one, not the rescue disk's. For a restore or transfer you can pick which drive to copy to, next to "To user on drive". Things that only work from inside a running Windows (saved passwords, Wi-Fi keys, new accounts, scheduled backups) aren't available there. Save your backup to a real drive: the rescue disk's `X:` drive is only memory and is wiped when you restart.
+
+The PC's printers (with their drivers), its installed software list and its Windows product key are read straight from the drive. The same goes for a drive you've taken out of another PC, when SafeHarbor runs as administrator. Printing preferences like paper size aren't included that way. Many newer PCs have no real key to find, because their licence is tied to the hardware or a Microsoft account.
+
+OneDrive files that were downloaded to the PC are copied like any other. Files that are only online (the ones with a cloud icon) have nothing on the drive to copy: SafeHarbor lists them as not copied, and you get them by signing in to OneDrive.
 
 A drive locked with BitLocker has to be unlocked first.
 

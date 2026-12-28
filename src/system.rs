@@ -1,5 +1,6 @@
 //! Small helpers that talk to Windows: drives, user profiles, admin rights, free space, reports.
 
+use crate::hive::Hive;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -8,7 +9,7 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-fn hidden(cmd: &mut Command) -> &mut Command {
+pub fn hidden(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -225,21 +226,23 @@ pub fn known_folder(profile: &str, name: &str) -> Option<String> {
     found
 }
 
+/// Where Windows keeps the places of a user's personal folders.
+const SHELL_FOLDERS: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders";
+
 fn find_known_folder(profile: &str, name: &str) -> Option<String> {
     let profile_path = Path::new(profile);
     // 1. The signed-in user on this Windows: ask Windows where the folder is.
-    let me = std::env::var("USERPROFILE").unwrap_or_default();
-    if !me.is_empty() && me.trim_end_matches('\\').eq_ignore_ascii_case(profile.trim_end_matches('\\')) {
-        let value_name = match name {
-            "Desktop" => "Desktop",
-            "Documents" => "Personal",
-            "Pictures" => "My Pictures",
-            "Music" => "My Music",
-            "Videos" => "My Video",
-            "Downloads" => "{374DE290-123F-4565-9164-39C4925E467B}",
-            _ => return None,
-        };
-        if let Some(raw) = user_reg_text(r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders", value_name) {
+    let value_name = match name {
+        "Desktop" => "Desktop",
+        "Documents" => "Personal",
+        "Pictures" => "My Pictures",
+        "Music" => "My Music",
+        "Videos" => "My Video",
+        "Downloads" => "{374DE290-123F-4565-9164-39C4925E467B}",
+        _ => return None,
+    };
+    if is_my_profile(profile) {
+        if let Some(raw) = user_reg_text(SHELL_FOLDERS, value_name) {
             let path = expand_env(&raw, profile);
             if Path::new(&path).is_dir() {
                 return if path.trim_end_matches('\\').eq_ignore_ascii_case(&profile_path.join(name).to_string_lossy()) {
@@ -250,23 +253,87 @@ fn find_known_folder(profile: &str, name: &str) -> Option<String> {
             }
         }
     }
-    // 2. Any other profile (or a drive from another PC): if the usual folder is empty and a
-    //    OneDrive folder has one with the same name, that's where the files went.
     let plain = profile_path.join(name);
-    let plain_has_files = std::fs::read_dir(&plain)
-        .map(|rd| rd.flatten().any(|e| !e.file_name().to_string_lossy().eq_ignore_ascii_case("desktop.ini")))
-        .unwrap_or(false);
-    if plain_has_files {
+    // 2. Any other profile (or a drive from another PC): what its own registry file says.
+    if let Some(path) = Hive::open(&profile_path.join("NTUSER.DAT")).and_then(|mut h| h.text(SHELL_FOLDERS, value_name)).and_then(|raw| old_path(&raw, profile)) {
+        if Path::new(&path).is_dir() && !path.trim_end_matches('\\').eq_ignore_ascii_case(&plain.to_string_lossy()) {
+            return Some(path);
+        }
+    }
+    // 3. That file can't be read while its user is signed in. If the usual folder has no files and
+    //    a OneDrive folder has one with the same name, that's where they went.
+    if has_files(&plain) {
         return None;
     }
-    let mut onedrives: Vec<PathBuf> = std::fs::read_dir(profile_path)
-        .ok()?
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().to_lowercase().starts_with("onedrive") && e.path().is_dir())
-        .map(|e| e.path())
+    onedrive_folders(profile).into_iter().map(|d| Path::new(&d).join(name)).find(|d| d.is_dir()).map(|d| d.to_string_lossy().to_string())
+}
+
+/// Does the folder have any files, at any depth? Links don't count: Windows puts hidden ones to
+/// Music, Pictures and Videos in everyone's Documents.
+pub fn has_files(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else { return false };
+    rd.flatten().any(|e| match e.file_type() {
+        Ok(t) if t.is_symlink() => false,
+        Ok(t) if t.is_dir() => has_files(&e.path()),
+        Ok(_) => !e.file_name().to_string_lossy().eq_ignore_ascii_case("desktop.ini"),
+        Err(_) => false,
+    })
+}
+
+/// A profile's OneDrive folders: personal, work or school ("OneDrive - Company"), and wherever
+/// else OneDrive was told to keep them.
+pub fn onedrive_folders(profile: &str) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(profile)
+        .into_iter()
+        .flat_map(|rd| rd.flatten())
+        .filter(|e| e.file_name().to_string_lossy().to_lowercase().starts_with("onedrive") && !e.file_type().is_ok_and(|t| t.is_symlink()) && e.path().is_dir())
+        .map(|e| e.path().to_string_lossy().to_string())
         .collect();
-    onedrives.sort();
-    onedrives.into_iter().map(|d| d.join(name)).find(|d| d.is_dir()).map(|d| d.to_string_lossy().to_string())
+    out.sort();
+    let mut hive = Hive::open(&Path::new(profile).join("NTUSER.DAT"));
+    for name in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
+        let set = if is_my_profile(profile) { user_reg_text("Environment", name).map(|raw| expand_env(&raw, profile)) } else { hive.as_mut().and_then(|h| h.text("Environment", name)).and_then(|raw| old_path(&raw, profile)) };
+        if let Some(path) = set.filter(|p| Path::new(p).is_dir() && !out.iter().any(|o| o.eq_ignore_ascii_case(p.trim_end_matches('\\')))) {
+            out.push(path.trim_end_matches('\\').to_string());
+        }
+    }
+    out
+}
+
+fn is_my_profile(profile: &str) -> bool {
+    let me = std::env::var("USERPROFILE").unwrap_or_default();
+    !me.is_empty() && me.trim_end_matches('\\').eq_ignore_ascii_case(profile.trim_end_matches('\\'))
+}
+
+/// Where a path from a profile's own registry is now. Its Windows called its drive C:, which here
+/// may have another letter (or be a Windows.old folder).
+fn old_path(raw: &str, profile: &str) -> Option<String> {
+    let path = expand_env(raw, profile);
+    let profile = profile.trim_end_matches('\\');
+    let after = |text: &str, start: &str| text.get(..start.len()).filter(|t| t.eq_ignore_ascii_case(start)).map(|_| text[start.len()..].to_string());
+    if after(&path, profile).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\')) || path.starts_with("\\\\") {
+        return Some(path);
+    }
+    let users = profile.to_lowercase().rfind("\\users\\")?;
+    let (drive, in_users) = (profile.get(..users)?, profile.get(users..)?);
+    if let Some(rest) = path.get(2..).and_then(|p| after(p, in_users)).filter(|r| r.is_empty() || r.starts_with('\\')) {
+        return Some(format!("{profile}{rest}"));
+    }
+    if let Some(rest) = after(&path, "C:\\") {
+        return Some(format!("{drive}\\{rest}"));
+    }
+    // Another drive of that PC. With a drive taken out of it, that letter is something else here.
+    (is_winpe() || drive.eq_ignore_ascii_case(system_drive().trim_end_matches('\\'))).then_some(path)
+}
+
+/// A profile's wallpaper picture and its fit, from its own registry file. The picture is None when
+/// it's no longer there.
+pub fn old_wallpaper(profile: &str) -> (Option<String>, Option<(String, String)>) {
+    let Some(mut h) = Hive::open(&Path::new(profile).join("NTUSER.DAT")) else { return (None, None) };
+    let mut read = |name: &str| h.text(r"Control Panel\Desktop", name);
+    let picture = read("WallPaper").and_then(|raw| old_path(&raw, profile)).filter(|p| Path::new(p).is_file());
+    let style = read("WallpaperStyle").map(|s| (s, read("TileWallpaper").unwrap_or_else(|| "0".into())));
+    (picture, style.filter(|(s, t)| s.chars().chain(t.chars()).all(|c| c.is_ascii_digit())))
 }
 
 /// Expand `%VARS%` in a registry path; `%USERPROFILE%` becomes the given profile folder.
@@ -293,6 +360,7 @@ fn expand_env(raw: &str, profile: &str) -> String {
 pub fn apply_restored(g: crate::items::Gen, dir: &Path) -> Result<String, String> {
     use crate::items::Gen;
     match g {
+        Gen::Fonts | Gen::UserFonts => crate::fonts::register(dir, g == Gen::Fonts),
         Gen::WifiKeys => {
             let files: Vec<PathBuf> = std::fs::read_dir(dir)
                 .map_err(|e| format!("Wi-Fi networks: {e}"))?
@@ -430,7 +498,7 @@ fn save_printers(dir: &Path) -> Result<(), String> {
 }
 
 /// Put back the printers `save_printers` saved.
-fn restore_printers(dir: &Path) -> Result<String, String> {
+pub fn restore_printers(dir: &Path) -> Result<String, String> {
     printer_summary(&printer_script(include_str!("printers_restore.ps1"), dir).map_err(|e| format!("Printers: {e}"))?)
 }
 
@@ -474,7 +542,7 @@ fn printer_summary(text: &str) -> Result<String, String> {
 }
 
 /// The last few lines a command printed (for the log when it fails).
-fn output_tail(out: &std::process::Output) -> String {
+pub fn output_tail(out: &std::process::Output) -> String {
     let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     let lines: Vec<&str> = text.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
     lines[lines.len().saturating_sub(3)..].join(" / ")
@@ -691,7 +759,7 @@ pub fn staging_root() -> PathBuf {
 }
 
 /// A fresh, empty staging folder for a gathered item, under the temp folder.
-fn staging(name: &str) -> Result<PathBuf, String> {
+pub fn staging(name: &str) -> Result<PathBuf, String> {
     let dir = staging_root().join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -791,6 +859,7 @@ pub fn gather(g: crate::items::Gen) -> Result<PathBuf, String> {
                 let _ = std::fs::write(dir.join("README.txt"), "Nothing was saved: this user has none of these settings.\r\n");
             }
         }
+        Gen::Fonts | Gen::UserFonts => return Err("fonts are copied as a folder".into()),
         Gen::LocalPolicies => return Err("local group policies are copied as a folder".into()),
         Gen::DesktopLayout => {
             if reg_export(r"HKCU\Software\Microsoft\Windows\Shell\Bags\1\Desktop", &dir.join("desktop_icon_layout.reg")) {
@@ -850,59 +919,39 @@ pub fn installed_software_csv_offline(software_hive: &Path, user_hives: &[PathBu
     if !software_hive.is_file() {
         return Err(format!("no Windows program list at \"{}\"", software_hive.display()));
     }
-    let script = r#"
+    #[cfg(not(windows))]
+    {
+        let _ = user_hives;
+        Err("only available on Windows".into())
+    }
+    #[cfg(windows)]
+    {
+        use crate::old_windows::reg::Hive;
+        // Closed again at the end, after PowerShell has let go of them.
+        let software = Hive::load(r"HKLM\SH_OLD_SW", software_hive)?;
+        // One user's damaged file shouldn't lose the PC's own programs.
+        let users: Vec<Hive> = user_hives.iter().filter(|h| h.is_file()).enumerate().filter_map(|(i, h)| Hive::load(&format!(r"HKU\SH_OLD_U{i}"), h).ok()).collect();
+        let uninstall = r"Microsoft\Windows\CurrentVersion\Uninstall\*";
+        let mut keys = vec![
+            format!(r"Registry::HKEY_LOCAL_MACHINE\{}\{uninstall}", software.key()),
+            format!(r"Registry::HKEY_LOCAL_MACHINE\{}\WOW6432Node\{uninstall}", software.key()),
+        ];
+        keys.extend(users.iter().map(|u| format!(r"Registry::HKEY_USERS\{}\Software\{uninstall}", u.key())));
+        let script = r#"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$ErrorActionPreference = 'Continue'
-$loaded = @()
-try {
-    # Left over from an earlier run that didn't finish
-    & reg.exe unload 'HKLM\SH_OLD_SW' 2>&1 | Out-Null
-    & reg.exe load 'HKLM\SH_OLD_SW' $env:SH_HIVE 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Windows couldn't open the old drive's program list" }
-    $loaded += 'HKLM\SH_OLD_SW'
-    $keys = @('Registry::HKEY_LOCAL_MACHINE\SH_OLD_SW\Microsoft\Windows\CurrentVersion\Uninstall\*',
-              'Registry::HKEY_LOCAL_MACHINE\SH_OLD_SW\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*')
-    $i = 0
-    foreach ($h in ($env:SH_USER_HIVES -split '\|' | Where-Object { $_ })) {
-        $name = "SH_OLD_U$i"
-        $i++
-        & reg.exe unload "HKU\$name" 2>&1 | Out-Null
-        & reg.exe load "HKU\$name" $h 2>&1 | Out-Null
-        if ($LASTEXITCODE -eq 0) {
-            $loaded += "HKU\$name"
-            $keys += "Registry::HKEY_USERS\$name\Software\Microsoft\Windows\CurrentVersion\Uninstall\*"
-        }
-    }
-    $csv = Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName } |
-        Sort-Object DisplayName -Unique | Select-Object DisplayName, DisplayVersion, Publisher, InstallDate |
-        ConvertTo-Csv -NoTypeInformation
-    $csv -join "`r`n"
-} catch {
-    'ERROR:' + $_.Exception.Message
-} finally {
-    # Let go of every handle before closing the files again
-    [GC]::Collect()
-    [GC]::WaitForPendingFinalizers()
-    foreach ($k in $loaded) { & reg.exe unload $k 2>&1 | Out-Null }
-}
+$keys = $env:SH_KEYS -split '\|'
+$csv = Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName } |
+    Sort-Object DisplayName -Unique | Select-Object DisplayName, DisplayVersion, Publisher, InstallDate |
+    ConvertTo-Csv -NoTypeInformation
+$csv -join "`r`n"
 "#;
-    let hives: Vec<String> = user_hives.iter().filter(|h| h.is_file()).map(|h| h.to_string_lossy().to_string()).collect();
-    let out = hidden(
-        Command::new("powershell")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
-            .env("SH_HIVE", software_hive)
-            .env("SH_USER_HIVES", hives.join("|")),
-    )
-    .output()
-    .map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    if let Some(err) = text.lines().find_map(|l| l.trim().strip_prefix("ERROR:")) {
-        return Err(err.trim().to_string());
+        let out = hidden(Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script]).env("SH_KEYS", keys.join("|"))).output().map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        if !text.contains("DisplayName") {
+            return Err(format!("no programs found on the old drive ({})", output_tail(&out)));
+        }
+        Ok(text)
     }
-    if !text.contains("DisplayName") {
-        return Err(format!("no programs found on the old drive ({})", output_tail(&out)));
-    }
-    Ok(text)
 }
 
 /// Printers as CSV text (name, driver, port).
@@ -1196,5 +1245,37 @@ mod printer_tests {
         assert_eq!(ps("$p = Get-Printer -Name 'SH Tëst (1)'; $o = Get-PrinterPort -Name 'SH_Test'; \"$($p.DriverName)|$($p.PortName)|$($p.Comment)|$($o.PrinterHostAddress)|$($o.PortNumber)\""), "Generic / Text Only|SH_Test|hello|192.0.2.10|9101");
         assert_eq!(ps(paper), "A5");
         assert!(restore_printers(&dir).unwrap().contains("already on this PC: SH Tëst (1)"));
+    }
+}
+
+#[cfg(test)]
+mod moved_folder_tests {
+    use super::*;
+
+    #[test]
+    fn paths_from_another_windows() {
+        let old = |raw: &str, profile: &str| old_path(raw, profile).unwrap_or_default();
+        assert_eq!(old(r"%USERPROFILE%\OneDrive\Documents", r"E:\Users\Sam"), r"E:\Users\Sam\OneDrive\Documents");
+        assert_eq!(old(r"C:\Users\sam\OneDrive\Documents", r"E:\Users\Sam"), r"E:\Users\Sam\OneDrive\Documents");
+        assert_eq!(old(r"C:\Users\Samuel\x", r"E:\Users\Sam"), r"E:\Users\Samuel\x");
+        assert_eq!(old(r"C:\Docs", r"C:\Windows.old\Users\Sam"), r"C:\Windows.old\Docs");
+        // Another drive of the old PC isn't the one with that letter here.
+        assert_eq!(old(r"Q:\Docs", r"E:\Users\Sam"), "");
+    }
+
+    #[test]
+    fn links_and_markers_are_not_files() {
+        let base = std::env::temp_dir().join(format!("sh_hasfiles_{}", std::process::id()));
+        std::fs::create_dir_all(base.join("music")).unwrap();
+        std::fs::create_dir_all(base.join("docs").join("Custom Office Templates")).unwrap();
+        std::fs::write(base.join("music").join("song.mp3"), "x").unwrap();
+        std::fs::write(base.join("docs").join("desktop.ini"), "x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(base.join("music"), base.join("docs").join("My Music")).unwrap();
+        #[cfg(windows)]
+        assert!(Command::new("cmd").args(["/c", "mklink", "/J"]).arg(base.join("docs").join("My Music")).arg(base.join("music")).output().unwrap().status.success());
+        assert!(!has_files(&base.join("docs")));
+        assert!(has_files(&base.join("music")) && has_files(&base));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

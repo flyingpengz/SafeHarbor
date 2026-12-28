@@ -44,7 +44,7 @@ impl App {
     fn select_all_row(&mut self, ui: &mut Ui, area: Rect, scope: Scope) {
         let painter = ui.painter().clone();
         let user = if scope == Scope::User { self.source_users().get(self.viewing).cloned().unwrap_or_default() } else { String::new() };
-        // Opt-in items (passwords & keys, cloud folders, fonts, Steam) are left as they are.
+        // Opt-in items (passwords & keys, cloud folders, Steam) are left as they are.
         let mut found = Vec::new();
         for i in self.visible_items(scope) {
             if !crate::app::is_opt_in(i) && self.item_found(&user, i) {
@@ -140,13 +140,13 @@ impl App {
                         idx += 1;
                     }
                     if *cat == Category::WebBrowsers {
-                        // Browser cache option card.
+                        // Cache and log option card.
                         let r = cell(idx);
                         let resp = ui.allocate_rect(r, Sense::click());
                         ui.painter().rect_filled(r, egui::CornerRadius::same(RADIUS), if resp.hovered() { CARD_HOVER } else { CARD });
                         theme::check_box(ui.painter(), Rect::from_min_size(r.min + vec2(8.0, 8.0), vec2(19.0, 20.0)), self.skip_browser_cache, true);
-                        ui.painter().text(r.min + vec2(34.0, 18.0), Align2::LEFT_CENTER, "Skip browser cache files", font(17.0), INK);
-                        ui.painter().text(r.min + vec2(34.0, 52.0), Align2::LEFT_CENTER, "Leaves out cache folders for smaller, faster copies", font(14.0), INK_MUTED);
+                        ui.painter().text(r.min + vec2(34.0, 18.0), Align2::LEFT_CENTER, "Skip cache & log files", font(17.0), INK);
+                        ui.painter().text(r.min + vec2(34.0, 52.0), Align2::LEFT_CENTER, "Leaves out junk from browsers and chat apps", font(14.0), INK_MUTED);
                         if resp.clicked() {
                             self.skip_browser_cache = !self.skip_browser_cache;
                         }
@@ -198,7 +198,8 @@ impl App {
         let path_rect = Rect::from_min_max(pos2(r.left() + 6.0, r.top() + 39.0), pos2(r.right() - 6.0, r.bottom() - 6.0));
         if let Kind::Report(_) = item.kind {
             let note = match (self.mode, found) {
-                (Mode::Backup, false) => "Can't be read from a rescue disk",
+                (Mode::Backup, false) if !self.is_admin => "Needs SafeHarbor running as administrator",
+                (Mode::Backup, false) => "No Windows found on that drive",
                 (Mode::Backup, true) => "Saved as a list in the backup, so you know what to reinstall",
                 (Mode::Restore, true) => "Copied to the Public Desktop (every user sees it)",
                 (Mode::Restore, false) => "Not in this backup",
@@ -221,9 +222,11 @@ impl App {
                 (Mode::Restore, true, Gen::MailPasswords) => "Restored to Documents\\SafeHarbor (delete them once used)",
                 (Mode::Restore, true, _) => "Restored to Documents\\SafeHarbor",
                 (Mode::Restore, false, _) => "Not in this backup",
+                (_, true, _) if !self.source_is_running() => "Read from the Windows on that drive",
                 (_, true, _) => "Saved from this PC when the backup runs",
+                (_, false, Gen::Printers | Gen::ProductKeys) if !self.is_admin && !self.source_is_running() => "Needs SafeHarbor running as administrator",
+                (_, false, Gen::Printers | Gen::ProductKeys) if !self.source_is_running() => "No Windows found on that drive",
                 (_, false, Gen::Printers) if !self.is_admin => "Needs SafeHarbor running as administrator",
-                (_, false, Gen::Printers) => "Only from the Windows that's running now",
                 (_, false, _) => "Only for the user signed in to this PC",
             };
             painter.text(path_rect.min + vec2(4.0, path_rect.height() / 2.0), Align2::LEFT_CENTER, note, font(14.5), if found { INK_MUTED } else { GHOST_TEXT });
@@ -501,7 +504,7 @@ impl App {
             }
             for item in CATALOG.iter().filter(|i| i.scope == Scope::User && self.is_checked(i.id)) {
                 let has = match (item.kind, self.mode) {
-                    (Kind::Generated(_), Mode::Backup) => self.can_gather(u),
+                    (Kind::Generated(_), Mode::Backup) => self.can_save_generated(u, item),
                     (Kind::Generated(_), Mode::Transfer) => false,
                     _ => self.paths.get(&(u.clone(), item.id)).map(|s| !s.trim().is_empty()).unwrap_or(false),
                 };
@@ -584,7 +587,7 @@ impl App {
             opt_y += 22.0;
         };
         match self.mode {
-            Mode::Backup => option(ui, &mut self.skip_browser_cache, "Skip browser cache files"),
+            Mode::Backup => option(ui, &mut self.skip_browser_cache, "Skip cache & log files"),
             Mode::Restore | Mode::Transfer => option(ui, &mut self.remove_source, "Remove source files (saves disk space)"),
         }
         option(ui, &mut self.keep_folder_dates, "Keep folder dates (slower)");

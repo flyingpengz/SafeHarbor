@@ -6,11 +6,15 @@
 
 #![allow(deprecated)] // filetime::set_file_mtime also works on folders, which std::fs::set_times does not on Windows
 
+use crate::cloud;
 use crate::items::{self, Gen, Report};
 use crate::lively::{self, Moved};
+use crate::old_windows::OldWindows;
+use crate::pc::PcInfo;
 use crate::system;
 use serde::{Deserialize, Serialize};
 use crate::settings::{EmailSettings, LogKeep};
+use crate::items::Junk;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
@@ -112,16 +116,17 @@ impl AfterJob {
 
 #[derive(Clone, Debug)]
 pub enum Source {
-    /// Copy a folder. `patterns` limits it to matching file names; `browser` allows skipping caches;
+    /// Copy a folder. `patterns` limits it to matching file names; `junk` is what can be left out of it;
     /// `flat` copies only the files directly in the folder (not its subfolders).
-    Dir { path: PathBuf, patterns: Option<Vec<String>>, browser: bool, flat: bool },
+    Dir { path: PathBuf, patterns: Option<Vec<String>>, junk: Junk, flat: bool },
     File(PathBuf),
     Report(Report),
     /// Data gathered from this machine into a staging folder, then copied like a folder.
     Generated(Gen),
-    /// The installed-software page of another Windows (a drive from the old PC), read from its
-    /// registry files. `target` is the page to write.
-    OfflineSoftware { software_hive: PathBuf, user_hives: Vec<PathBuf> },
+    /// The same two, read from the registry files of a Windows that isn't running (on a PC
+    /// started from a rescue disk, or a drive from the old PC).
+    OldReport(Report, OldWindows),
+    OldGenerated(Gen, OldWindows),
 }
 
 #[derive(Clone, Debug)]
@@ -217,8 +222,17 @@ fn earlier_backups(location: &Path, tasks: &[Task]) -> Vec<PathBuf> {
 pub struct JobSpec {
     pub mode: Mode,
     pub tasks: Vec<Task>,
+    /// Tasks (by position) that leave out what other tasks already copy: a OneDrive folder holds
+    /// the Desktop, Documents and Pictures it took over, and those keep their own place.
+    pub no_repeats: Vec<usize>,
+    /// Folders that hold a user's files but weren't chosen: (user, folder, how to include it).
+    /// Files in them that no task copies get a warning.
+    pub not_chosen: Vec<(String, PathBuf, String)>,
+    /// The PC the files come from (backup) or go to.
+    pub pc: PcInfo,
     pub exclude_files: Vec<String>,
     pub exclude_dirs: Vec<PathBuf>,
+    /// Leave out browsers' caches, and chat apps' caches, logs and temporary files.
     pub skip_browser_cache: bool,
     pub on_exists: OnExists,
     pub purge: bool,
@@ -307,6 +321,8 @@ pub struct Progress {
     pub copied_bytes: u64,
     pub failed_files: u64,
     pub failed_bytes: u64,
+    /// Failed files whose contents are only in the cloud: trying them again here can't help.
+    pub online_only_files: u64,
     /// Files counted in `copied_files` that were left alone (already there, or deleted meanwhile).
     pub skipped_files: u64,
     /// Bytes of files left alone because they already existed (Skip / Keep newest).
@@ -319,7 +335,7 @@ pub struct Progress {
     pub prompt: Option<Prompt>,
     pub log_file: Option<PathBuf>,
     pub quit_requested: bool,
-    /// Files that could not be copied (or didn't match the original afterwards): label, source, target.
+    /// Files worth trying again: they could not be copied (or didn't match the original afterwards): label, source, target.
     pub failed: Vec<(String, PathBuf, PathBuf)>,
     /// Restore: the folders holding saved passwords (browsers, email), ready to import, then delete.
     pub passwords_dirs: Vec<PathBuf>,
@@ -335,6 +351,7 @@ impl Default for Progress {
             copied_bytes: 0,
             failed_files: 0,
             failed_bytes: 0,
+            online_only_files: 0,
             skipped_files: 0,
             skipped_bytes: 0,
             done_bytes: 0,
@@ -387,6 +404,8 @@ struct Ctx {
     last_os_error: Option<i32>,
     /// The last copy attempt gave up because it made no progress (no retries for it).
     timed_out: bool,
+    /// The last copy attempt failed because the file's contents are only in the cloud (no retries for it).
+    online_only: bool,
     /// Snapshots made for files in use, per drive ("c:\"): (ID, device), or why there's none.
     snapshots: HashMap<String, Result<(String, String), String>>,
     /// Numbers the temporary names of watched copies, so a stuck copy never touches a newer one.
@@ -456,6 +475,7 @@ pub fn start(spec: JobSpec, repaint: impl Fn() + Send + 'static) -> JobHandle {
         last_error: None,
         last_os_error: None,
         timed_out: false,
+        online_only: false,
         snapshots: HashMap::new(),
         part_counter: 0,
     };
@@ -473,7 +493,7 @@ fn is_excluded_root(path: &Path, spec: &JobSpec) -> bool {
     })
 }
 
-fn is_excluded_dir(path: &Path, spec: &JobSpec, browser: bool) -> bool {
+fn is_excluded_dir(path: &Path, spec: &JobSpec, junk: Junk) -> bool {
     if is_excluded_root(path, spec) {
         return true;
     }
@@ -482,10 +502,26 @@ fn is_excluded_dir(path: &Path, spec: &JobSpec, browser: bool) -> bool {
     if spec.exclude_dir_names.iter().any(|p| if p.contains('\\') { items::wildcard_match(p, &path.to_string_lossy()) } else { items::wildcard_match(p, &name) }) {
         return true;
     }
-    if browser && spec.skip_browser_cache && !name.is_empty() {
-        return items::BROWSER_CACHE_DIRS.iter().any(|c| c.eq_ignore_ascii_case(&name));
+    if !spec.skip_browser_cache {
+        return false;
     }
-    false
+    let dirs = match junk {
+        Junk::None => return false,
+        Junk::Browser => items::BROWSER_CACHE_DIRS,
+        Junk::Chat => items::CHAT_JUNK_DIRS,
+    };
+    dirs.iter().any(|c| c.eq_ignore_ascii_case(&name))
+}
+
+/// A database journal with nothing left to undo: empty, or its header is blanked out (how SQLite
+/// marks it finished). Any other journal is needed to open its database after a crash, so it's
+/// copied; so is one that can't be read.
+fn is_finished_journal(path: &Path, name: &str, size: u64) -> bool {
+    if !name.ends_with("-journal") {
+        return false;
+    }
+    let mut header = [0u8; 28];
+    size == 0 || fs::File::open(path).and_then(|mut f| f.read_exact(&mut header)).is_ok_and(|_| header == [0u8; 28])
 }
 
 /// Browser files kept by "bookmarks only": Chromium's Bookmarks, Firefox's places database and
@@ -501,16 +537,16 @@ fn is_excluded_file(name: &str, spec: &JobSpec) -> bool {
 
 /// List the files of a folder (no links or junctions, so profile loops are avoided).
 /// Returns the folders that couldn't be read, relative to `dir`.
-fn walk(dir: &Path, rel: &Path, spec: &JobSpec, browser: bool, patterns: &Option<Vec<String>>, out: &mut Vec<(PathBuf, PathBuf, u64)>, cancel: &AtomicBool) -> Vec<PathBuf> {
+fn walk(dir: &Path, rel: &Path, spec: &JobSpec, junk: Junk, patterns: &Option<Vec<String>>, out: &mut Vec<(PathBuf, PathBuf, u64)>, cancel: &AtomicBool) -> Vec<PathBuf> {
     let mut unreadable = Vec::new();
-    walk_depth(dir, rel, spec, browser, patterns, false, out, &mut unreadable, cancel);
+    walk_depth(dir, rel, spec, junk, patterns, false, out, &mut unreadable, cancel);
     unreadable
 }
 
 #[allow(clippy::too_many_arguments)]
-fn walk_depth(dir: &Path, rel: &Path, spec: &JobSpec, browser: bool, patterns: &Option<Vec<String>>, flat: bool, out: &mut Vec<(PathBuf, PathBuf, u64)>, unreadable: &mut Vec<PathBuf>, cancel: &AtomicBool) {
+fn walk_depth(dir: &Path, rel: &Path, spec: &JobSpec, junk: Junk, patterns: &Option<Vec<String>>, flat: bool, out: &mut Vec<(PathBuf, PathBuf, u64)>, unreadable: &mut Vec<PathBuf>, cancel: &AtomicBool) {
     // The folder being copied is never left out by the folder exclusions themselves (only what's in it).
-    if cancel.load(Ordering::Relaxed) || (!rel.as_os_str().is_empty() && is_excluded_dir(dir, spec, browser)) || (rel.as_os_str().is_empty() && is_excluded_root(dir, spec)) {
+    if cancel.load(Ordering::Relaxed) || (!rel.as_os_str().is_empty() && is_excluded_dir(dir, spec, junk)) || (rel.as_os_str().is_empty() && is_excluded_root(dir, spec)) {
         return;
     }
     let rd = match fs::read_dir(dir) {
@@ -537,13 +573,13 @@ fn walk_depth(dir: &Path, rel: &Path, spec: &JobSpec, browser: bool, patterns: &
         let name_s = name.to_string_lossy();
         if ft.is_dir() {
             if !flat {
-                walk_depth(&e.path(), &rel.join(&name), spec, browser, patterns, false, out, unreadable, cancel);
+                walk_depth(&e.path(), &rel.join(&name), spec, junk, patterns, false, out, unreadable, cancel);
             }
         } else if ft.is_file() {
             if is_excluded_file(&name_s, spec) {
                 continue;
             }
-            if browser && spec.bookmarks_only && !is_bookmark_file(rel, &name_s) {
+            if junk == Junk::Browser && spec.bookmarks_only && !is_bookmark_file(rel, &name_s) {
                 continue;
             }
             if let Some(pats) = patterns {
@@ -551,7 +587,11 @@ fn walk_depth(dir: &Path, rel: &Path, spec: &JobSpec, browser: bool, patterns: &
                     continue;
                 }
             }
-            let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+            let meta = e.metadata();
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            if junk == Junk::Chat && spec.skip_browser_cache && (items::is_chat_junk_file(&name_s) || (meta.is_ok() && is_finished_journal(&e.path(), &name_s, size))) {
+                continue;
+            }
             out.push((e.path(), rel.join(&name), size));
         }
     }
@@ -581,9 +621,13 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
         Mode::Restore => "Starting restoration",
         Mode::Transfer => "Starting transfer",
     };
-    ctx.log(Level::Title, format!("{} - {} on {}", starting, started.format("%Y/%m/%d %H:%M"), system::computer_name()));
+    ctx.log(Level::Title, format!("{} - {} on {}", starting, started.format("%Y/%m/%d %H:%M"), spec.pc.name));
+    let details = spec.pc.details();
+    if !details.is_empty() {
+        ctx.log(Level::Info, format!("{}: {}", spec.pc.name, details));
+    }
     if spec.event_log {
-        system::write_event("INFORMATION", 1, &format!("SafeHarbor: {} started on {}", spec.mode.log_prefix().to_lowercase(), system::computer_name()));
+        system::write_event("INFORMATION", 1, &format!("SafeHarbor: {} started on {}", spec.mode.log_prefix().to_lowercase(), spec.pc.name));
     }
 
     for dir in earlier {
@@ -595,7 +639,7 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
     ctx.log(Level::Info, "Listing files to copy");
     let mut jobs: Vec<FileJob> = Vec::new();
     let mut reports: Vec<(usize, Report, PathBuf)> = Vec::new();
-    let mut offline_lists: Vec<(usize, PathBuf, Vec<PathBuf>, PathBuf)> = Vec::new();
+    let mut offline_lists: Vec<(usize, Report, OldWindows, PathBuf)> = Vec::new();
     let mut purge_roots: Vec<(PathBuf, usize)> = Vec::new();
     // Where unreadable source folders go: what an earlier backup saved there must survive a purge.
     let mut keep_in_purge: Vec<PathBuf> = Vec::new();
@@ -610,14 +654,14 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
         }
         (ctx.repaint)();
         match &task.source {
-            Source::Dir { path, patterns, browser, flat } => {
+            Source::Dir { path, patterns, junk, flat } => {
                 if !path.is_dir() {
                     ctx.log(Level::Warning, format!("{}: Not found \"{}\"", task.label, path.display()));
                     continue;
                 }
                 let mut files = Vec::new();
                 let mut unreadable = Vec::new();
-                walk_depth(path, Path::new(""), &spec, *browser, patterns, *flat, &mut files, &mut unreadable, &ctx.cancel);
+                walk_depth(path, Path::new(""), &spec, *junk, patterns, *flat, &mut files, &mut unreadable, &ctx.cancel);
                 for rel in unreadable.iter().take(MAX_UNREADABLE_LOGGED) {
                     ctx.log(Level::Warning, format!("{}: Could not read the folder \"{}\", its files are not copied", task.label, path.join(rel).display()));
                 }
@@ -636,13 +680,30 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
                 _ => ctx.log(Level::Warning, format!("{}: Not found \"{}\"", task.label, path.display())),
             },
             Source::Report(r) => reports.push((ti, *r, task.target.clone())),
-            Source::OfflineSoftware { software_hive, user_hives } => offline_lists.push((ti, software_hive.clone(), user_hives.clone(), task.target.clone())),
+            Source::OldReport(r, old) => offline_lists.push((ti, *r, old.clone(), task.target.clone())),
+            Source::OldGenerated(g, old) => {
+                ctx.log(Level::Info, format!("{}: reading from \"{}\"", task.label, old.dir.display()));
+                match old.gather(*g) {
+                    Ok(found) => {
+                        for (from, to) in std::iter::once((&found.staging, task.target.clone())).chain(found.folders.iter().map(|(f, t)| (f, task.target.join(t)))) {
+                            let mut files = Vec::new();
+                            walk(from, Path::new(""), &spec, Junk::None, &None, &mut files, &ctx.cancel);
+                            for (src, rel, size) in files {
+                                jobs.push(FileJob { src, dst: to.join(&rel), size, label_idx: ti, last_use: true });
+                            }
+                            dir_pairs.push((from.clone(), to));
+                        }
+                        staging_dirs.push(found.staging);
+                    }
+                    Err(e) => ctx.log(Level::Error, format!("{}: {}", task.label, e)),
+                }
+            }
             Source::Generated(g) => {
                 ctx.log(Level::Info, format!("{}: gathering from this machine", task.label));
                 match system::gather(*g) {
                     Ok(staging) => {
                         let mut files = Vec::new();
-                        walk(&staging, Path::new(""), &spec, false, &None, &mut files, &ctx.cancel);
+                        walk(&staging, Path::new(""), &spec, Junk::None, &None, &mut files, &ctx.cancel);
                         if files.is_empty() {
                             ctx.log(Level::Warning, format!("{}: nothing to save", task.label));
                         }
@@ -654,6 +715,22 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
                     }
                     Err(e) => ctx.log(Level::Error, format!("{}: {}", task.label, e)),
                 }
+            }
+        }
+    }
+    let key = |p: &Path| p.to_string_lossy().to_lowercase();
+    if !spec.no_repeats.is_empty() {
+        let others: HashSet<String> = jobs.iter().filter(|j| !spec.no_repeats.contains(&j.label_idx)).map(|j| key(&j.src)).collect();
+        jobs.retain(|j| !spec.no_repeats.contains(&j.label_idx) || !others.contains(&key(&j.src)));
+    }
+    if !spec.not_chosen.is_empty() && !ctx.cancelled() {
+        let copied: HashSet<String> = jobs.iter().map(|j| key(&j.src)).collect();
+        for (user, dir, how) in &spec.not_chosen {
+            let mut files = Vec::new();
+            walk(dir, Path::new(""), &spec, Junk::None, &None, &mut files, &ctx.cancel);
+            files.retain(|(src, rel, _)| !copied.contains(&key(src)) && !is_folder_marker(rel));
+            if let Some((_, example, _)) = files.first() {
+                ctx.log(Level::Warning, format!("{}: {} file(s) in \"{}\" are not in this {} (for example \"{}\"). {}", user, files.len(), dir.display(), spec.mode.log_prefix().to_lowercase(), example.display(), how));
             }
         }
     }
@@ -696,7 +773,7 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
         for (root, ti) in &purge_roots {
             let mut existing = Vec::new();
             let no_excl = JobSpec { exclude_dirs: vec![], exclude_files: vec![], ..spec.clone() };
-            walk(root, Path::new(""), &no_excl, false, &None, &mut existing, &ctx.cancel);
+            walk(root, Path::new(""), &no_excl, Junk::None, &None, &mut existing, &ctx.cancel);
             for (path, _, _) in existing {
                 if !wanted.contains(&path.to_string_lossy().to_lowercase()) && !keep_in_purge.iter().any(|k| path.starts_with(k)) {
                     match fs::remove_file(&path) {
@@ -744,12 +821,12 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
             Report::InstalledSoftware => {
                 ctx.log(Level::Info, "Exporting installed software list");
                 system::installed_software_csv().map(|csv| {
-                    report_html("Installed software", &["Name", "Version", "Publisher", "Installed on"], &csv, Some(3))
+                    report_html(&spec.pc, "Installed software", &["Name", "Version", "Publisher", "Installed on"], &csv, Some(3))
                 })
             }
             Report::Printers => {
                 ctx.log(Level::Info, "Exporting printers list");
-                system::printers_csv().map(|csv| report_html("Printers", &["Name", "Driver", "Port", "Network", "Shared"], &csv, None))
+                system::printers_csv().map(|csv| report_html(&spec.pc, "Printers", &["Name", "Driver", "Port", "Network", "Shared"], &csv, None))
             }
         };
         match result {
@@ -766,16 +843,25 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
         }
     }
 
-    // The old PC's installed programs (transfer from another drive).
-    for (ti, hive, user_hives, target) in &offline_lists {
+    // The lists of a Windows that isn't running.
+    for (ti, r, old, target) in &offline_lists {
         if ctx.cancelled() {
             break;
         }
         let label = &spec.tasks[*ti].label;
-        ctx.log(Level::Info, "Reading the old drive's installed software list");
-        match system::installed_software_csv_offline(hive, user_hives) {
-            Ok(csv) => {
-                let html = report_html("Installed software (old PC)", &["Name", "Version", "Publisher", "Installed on"], &csv, Some(3));
+        let page = match r {
+            Report::InstalledSoftware => {
+                ctx.log(Level::Info, "Reading the old drive's installed software list");
+                system::installed_software_csv_offline(&old.software_hive(), &old.user_hives)
+                    .map(|csv| report_html(&spec.pc, "Installed software (old PC)", &["Name", "Version", "Publisher", "Installed on"], &csv, Some(3)))
+            }
+            Report::Printers => {
+                ctx.log(Level::Info, "Reading the old drive's printers list");
+                old.printers_csv().map(|csv| report_html(&spec.pc, "Printers (old PC)", &["Name", "Driver", "Port", "Network", "Shared"], &csv, None))
+            }
+        };
+        match page {
+            Ok(html) => {
                 if let Some(parent) = target.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
@@ -792,6 +878,18 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
     for (_, made) in ctx.snapshots.drain() {
         if let Ok((id, _)) = made {
             system::vss_delete(&id);
+        }
+    }
+
+    // Folders with nothing in them (or only with files left out) are part of the layout too.
+    for (ti, task) in spec.tasks.iter().enumerate() {
+        if let Source::Dir { path, patterns: None, junk: Junk::None, flat: false } = &task.source {
+            let elsewhere: Vec<&Path> = if spec.no_repeats.contains(&ti) {
+                spec.tasks.iter().filter_map(|t| match &t.source { Source::Dir { path: p, .. } if p != path => Some(p.as_path()), _ => None }).collect()
+            } else {
+                Vec::new()
+            };
+            copy_folders(path, &task.target, &spec, &elsewhere, &ctx.cancel);
         }
     }
 
@@ -903,11 +1001,15 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
             Mode::Transfer => "Transfer job is finished!",
         };
         ctx.log(Level::Title, finished);
-        let (copied, failed) = {
+        let (copied, failed, online_only) = {
             let p = ctx.p.lock().unwrap();
-            (p.copied_files - p.skipped_files, p.failed_files)
+            (p.copied_files - p.skipped_files, p.failed_files, p.online_only_files)
         };
-        if failed == 0 && copied > 0 {
+        if online_only > 0 {
+            ctx.log(Level::Error, format!("{} file(s) are only online and were not copied. Sign in to OneDrive (or the cloud service they're in) to download them.", online_only));
+        }
+        let failed = failed - online_only;
+        if failed == 0 && online_only == 0 && copied > 0 {
             ctx.log(Level::Ok, format!("All {} copied files were checked and match the originals", copied));
         } else if failed > 0 {
             ctx.log(Level::Error, format!("{} file(s) could not be copied. Use \"Retry failed files\" to try them again.", failed));
@@ -951,7 +1053,7 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
             } else {
                 "finished"
             };
-            let subject = format!("SafeHarbor {} on {} {}", spec.mode.log_prefix().to_lowercase(), system::computer_name(), state);
+            let subject = format!("SafeHarbor {} on {} {}", spec.mode.log_prefix().to_lowercase(), spec.pc.name, state);
             match system::send_mail(mail, &subject, &log_html(&spec, &ctx.html, started)) {
                 Ok(()) => ctx.log(Level::Ok, format!("Log emailed to {}", mail.to.trim())),
                 Err(e) => ctx.log(Level::Warning, format!("Could not email the log ({})", e)),
@@ -1095,8 +1197,9 @@ fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists)
 
     // The original stays until every account that gets this file has its copy.
     let moving = spec.remove_source && spec.mode != Mode::Backup && job.last_use && !ctx.p.lock().unwrap().failed.iter().any(|f| f.1 == job.src);
-    // Same drive and moving: a rename is enough (it replaces a file already there).
-    if moving && same_drive(&job.src, &dst) {
+    // Same drive and moving: a rename is enough (it replaces a file already there). Not for a cloud
+    // file Windows can't open here: moved as it is, it still couldn't be opened.
+    if moving && same_drive(&job.src, &dst) && !cloud::is_blocked(&job.src) {
         if fs::rename(&job.src, &dst).is_ok() {
             done(ctx, job.size);
             return;
@@ -1114,7 +1217,7 @@ fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists)
         }
     }
     let mut attempt = 0;
-    while !ok && attempt < RETRIES && !ctx.cancelled() && !ctx.timed_out {
+    while !ok && attempt < RETRIES && !ctx.cancelled() && !ctx.timed_out && !ctx.online_only {
         attempt += 1;
         if !from.exists() {
             break;
@@ -1150,13 +1253,21 @@ fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists)
         return;
     }
     let why = ctx.last_error.take().map(|e| format!(" ({})", e)).unwrap_or_default();
-    ctx.log(Level::Error, format!("Copy failed{}. Skipping to next file \"{}\"", why, job.src.display()));
+    if ctx.online_only {
+        ctx.log(Level::Error, format!("Not copied, only online: \"{}\". Its contents are not on this drive, get it from OneDrive (or the cloud service it's in)", job.src.display()));
+    } else {
+        ctx.log(Level::Error, format!("Copy failed{}. Skipping to next file \"{}\"", why, job.src.display()));
+    }
     {
         let mut p = ctx.p.lock().unwrap();
         p.failed_files += 1;
         p.failed_bytes += job.size;
         p.done_bytes = p.finished_bytes();
-        p.failed.push((label.clone(), job.src.clone(), dst.clone()));
+        if ctx.online_only {
+            p.online_only_files += 1;
+        } else {
+            p.failed.push((label.clone(), job.src.clone(), dst.clone()));
+        }
     }
     // Is the target still there?
     if let Some(root) = drive_root(&dst) {
@@ -1202,6 +1313,8 @@ fn skip(ctx: &mut Ctx, job: &FileJob, label: &str) {
 pub fn retry_spec(previous: &JobSpec, failed: &[(String, PathBuf, PathBuf)]) -> JobSpec {
     JobSpec {
         tasks: failed.iter().map(|(label, src, dst)| Task { label: label.clone(), source: Source::File(src.clone()), target: dst.clone() }).collect(),
+        no_repeats: vec![],
+        not_chosen: vec![],
         exclude_files: vec![],
         exclude_dirs: vec![],
         on_exists: OnExists::Overwrite,
@@ -1232,7 +1345,7 @@ fn copy_matches(spec: &JobSpec, src: &Path, dst: &Path, listed: u64) -> bool {
 
 /// Compare two files byte for byte.
 fn same_contents(a: &Path, b: &Path) -> std::io::Result<bool> {
-    let (mut fa, mut fb) = (fs::File::open(a)?, fs::File::open(b)?);
+    let (mut fa, mut fb) = (cloud::open(a)?, fs::File::open(b)?);
     let (mut ba, mut bb) = (vec![0u8; CHUNK], vec![0u8; CHUNK]);
     loop {
         let na = read_full(&mut fa, &mut ba)?;
@@ -1347,6 +1460,7 @@ fn copy_once(spec: &JobSpec, ctx: &mut Ctx, src: &Path, dst: &Path, size: u64) -
     ctx.last_error = None;
     ctx.last_os_error = None;
     ctx.timed_out = false;
+    ctx.online_only = false;
     if spec.copy_timeout > 0 {
         return try_copy_watched(ctx, src, dst, spec.copy_timeout);
     }
@@ -1356,11 +1470,12 @@ fn copy_once(spec: &JobSpec, ctx: &mut Ctx, src: &Path, dst: &Path, size: u64) -
 fn note_error(ctx: &mut Ctx, e: &std::io::Error) {
     ctx.last_error = Some(e.to_string());
     ctx.last_os_error = e.raw_os_error();
+    ctx.online_only = cloud::is_online_only(e);
 }
 
 fn try_copy_direct(ctx: &mut Ctx, src: &Path, dst: &Path, size: u64) -> bool {
     let part = part_path(ctx, dst);
-    let copied = if size <= PROGRESS_COPY_THRESHOLD {
+    let copied = if size <= PROGRESS_COPY_THRESHOLD && !cloud::is_blocked(src) {
         fs::copy(src, &part).map(|_| {
             if let Ok(meta) = fs::metadata(src) {
                 keep_hidden(&part, &meta);
@@ -1488,7 +1603,7 @@ fn keep_hidden(dst: &Path, original: &fs::Metadata) {
 
 /// Copy `src` to `dst` in chunks, reporting the bytes written so far. Ok(false) when aborted.
 fn copy_stream(src: &Path, dst: &Path, abort: &AtomicBool, progress: impl Fn(u64)) -> std::io::Result<bool> {
-    let mut input = fs::File::open(src)?;
+    let mut input = cloud::open(src)?;
     let meta = input.metadata()?;
     let mut output = create_like(dst, &meta)?;
     let mut buf = vec![0u8; CHUNK];
@@ -1517,6 +1632,29 @@ fn copy_stream(src: &Path, dst: &Path, abort: &AtomicBool, progress: impl Fn(u64
         let _ = fs::set_permissions(dst, perm);
     }
     Ok(true)
+}
+
+/// Make the folders `src` has in `dst`, except excluded ones and those in `elsewhere` (copied to
+/// their own place).
+fn copy_folders(src: &Path, dst: &Path, spec: &JobSpec, elsewhere: &[&Path], cancel: &AtomicBool) {
+    if cancel.load(Ordering::Relaxed) || elsewhere.iter().any(|e| path_within(src, e)) {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(src) else { return };
+    if !dst.is_dir() {
+        let _ = fs::create_dir_all(dst);
+    }
+    for e in rd.flatten() {
+        if e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) && !is_excluded_dir(&e.path(), spec, Junk::None) {
+            copy_folders(&e.path(), &dst.join(e.file_name()), spec, elsewhere, cancel);
+        }
+    }
+}
+
+/// Files Windows and OneDrive keep in a folder for themselves: desktop.ini and `.<GUID>`.
+fn is_folder_marker(file: &Path) -> bool {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    name.eq_ignore_ascii_case("desktop.ini") || (name.len() == 37 && name.starts_with('.') && name.matches('-').count() == 4)
 }
 
 fn copy_folder_dates(src: &Path, dst: &Path) {
@@ -1574,12 +1712,13 @@ fn parse_csv(text: &str) -> Vec<Vec<String>> {
 /// A report (installed software, printers) as a web page: a styled table with a search box.
 /// The first CSV row (PowerShell's column names) is replaced by `headers`. `date_col` holds
 /// dates written as yyyymmdd, shown as yyyy-mm-dd.
-fn report_html(title: &str, headers: &[&str], csv: &str, date_col: Option<usize>) -> String {
+fn report_html(pc: &PcInfo, title: &str, headers: &[&str], csv: &str, date_col: Option<usize>) -> String {
     let mut rows = parse_csv(csv);
     if !rows.is_empty() {
         rows.remove(0);
     }
-    let computer = html_escape(&system::computer_name());
+    let computer = html_escape(&pc.name);
+    let details = if pc.details().is_empty() { String::new() } else { format!("<div class=\"meta\">{}</div>", html_escape(&pc.details())) };
     let date = chrono::Local::now().format("%Y-%m-%d %H:%M");
     let mut h = String::new();
     h.push_str("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
@@ -1603,10 +1742,11 @@ fn report_html(title: &str, headers: &[&str], csv: &str, date_col: Option<usize>
          </style></head><body>",
     );
     h.push_str(&format!(
-        "<header><h1>{}</h1><div class=\"meta\">{} &middot; {} &middot; saved by SafeHarbor</div></header><main><div class=\"card\">",
+        "<header><h1>{}</h1><div class=\"meta\">{} &middot; {} &middot; saved by SafeHarbor</div>{}</header><main><div class=\"card\">",
         html_escape(title),
         computer,
-        date
+        date,
+        details
     ));
     h.push_str("<input id=\"q\" type=\"search\" placeholder=\"Search...\" oninput=\"f()\"><table><thead><tr>");
     for c in headers {
@@ -1629,7 +1769,8 @@ fn report_html(title: &str, headers: &[&str], csv: &str, date_col: Option<usize>
     // <script type="application/json" id="safeharbor-data">{"report":..., "computer":..., "columns":[...], "rows":[[...]]}</script>
     let data = serde_json::json!({
         "report": title,
-        "computer": system::computer_name(),
+        "computer": pc.name,
+        "pc": pc.details(),
         "date": date.to_string(),
         "columns": headers,
         "rows": rows.iter().map(|r| (0..headers.len()).map(|i| r.get(i).cloned().unwrap_or_default()).collect::<Vec<_>>()).collect::<Vec<_>>(),
@@ -1675,7 +1816,7 @@ fn log_html(spec: &JobSpec, lines: &[LogLine], started: chrono::DateTime<chrono:
     body.push_str("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>");
     body.push_str(&format!("{} log</title>", spec.mode.log_prefix()));
     body.push_str("<style>body{font-family:Segoe UI,Arial,sans-serif;background:#1C6E8C;color:#1B2B34;margin:0}h1{background:linear-gradient(#0E3A5C,#1C6E8C);color:#fff;margin:0;padding:12px 16px;font-weight:400}table{border-collapse:collapse;width:100%;background:#fff}td{padding:3px 8px;border-bottom:1px solid #C9D3D8;font-size:14px;vertical-align:top}.Title td{background:#93C3D4;font-weight:600}.Warning td{color:#B57A12}.Error td{color:#C03A3A;font-weight:600}.Ok td{color:#128679}</style></head><body>");
-    body.push_str(&format!("<h1>{} log - {} - {}</h1><table>", spec.mode.log_prefix(), html_escape(&system::computer_name()), started.format("%Y/%m/%d %H:%M")));
+    body.push_str(&format!("<h1>{} log - {} - {}</h1><table>", spec.mode.log_prefix(), html_escape(&spec.pc.name), started.format("%Y/%m/%d %H:%M")));
     for l in lines {
         body.push_str(&format!("<tr class=\"{:?}\"><td>{}</td><td>{}</td></tr>", l.level, l.time, html_escape(&l.text)));
     }
@@ -1708,8 +1849,11 @@ mod tests {
         fs::write(src.join("skip.tmp"), "x").unwrap();
         let spec = JobSpec {
             mode: Mode::Backup,
-            tasks: vec![Task { label: "t".into(), source: Source::Dir { path: src.clone(), patterns: None, browser: false, flat: false }, target: dst.clone() }],
+            tasks: vec![Task { label: "t".into(), source: Source::Dir { path: src.clone(), patterns: None, junk: Junk::None, flat: false }, target: dst.clone() }],
             exclude_files: vec!["*.tmp".into()],
+            no_repeats: vec![],
+            not_chosen: vec![],
+            pc: PcInfo::default(),
             exclude_dirs: vec![],
             skip_browser_cache: false,
             on_exists: OnExists::KeepBoth,
@@ -1766,8 +1910,11 @@ mod tests {
     fn spec_for(mode: Mode, src: &Path, dst: &Path) -> JobSpec {
         JobSpec {
             mode,
-            tasks: vec![Task { label: "t".into(), source: Source::Dir { path: src.to_path_buf(), patterns: None, browser: false, flat: false }, target: dst.to_path_buf() }],
+            tasks: vec![Task { label: "t".into(), source: Source::Dir { path: src.to_path_buf(), patterns: None, junk: Junk::None, flat: false }, target: dst.to_path_buf() }],
             exclude_files: vec![],
+            no_repeats: vec![],
+            not_chosen: vec![],
+            pc: PcInfo::default(),
             exclude_dirs: vec![],
             skip_browser_cache: false,
             on_exists: OnExists::Overwrite,
@@ -1793,6 +1940,34 @@ mod tests {
             event_log: false,
             email: None,
         }
+    }
+
+    /// A OneDrive folder next to the Desktop it holds: nothing twice, empty folders kept. When it
+    /// isn't chosen, its other files get a warning.
+    #[test]
+    fn onedrive_beside_its_personal_folders() {
+        let base = std::env::temp_dir().join(format!("sh_onedrive_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (one, out) = (base.join("OneDrive"), base.join("out"));
+        for d in ["Desktop/Empty", "Attachments", "Nothing/Here"] {
+            fs::create_dir_all(one.join(d)).unwrap();
+        }
+        for f in ["Desktop/a.txt", "Attachments/b.txt", "desktop.ini", ".849C9593-D756-4E56-8D6E-42412F2A707B"] {
+            fs::write(one.join(f), "x").unwrap();
+        }
+        let mut spec = spec_for(Mode::Backup, &one.join("Desktop"), &out.join("Desktop"));
+        spec.not_chosen = vec![("Sam".into(), one.clone(), "Tick it.".into())];
+        let warned = |p: &Progress| p.log.iter().filter(|l| l.level == Level::Warning && l.text.contains("Sam: 1 file(s)") && l.text.contains("b.txt")).count();
+        assert_eq!(warned(&run_to_end(spec.clone())), 1);
+        assert!(out.join("Desktop").join("Empty").is_dir());
+
+        spec.tasks.push(Task { label: "o".into(), source: Source::Dir { path: one.clone(), patterns: None, junk: Junk::None, flat: false }, target: out.join("OneDrive") });
+        spec.no_repeats = vec![1];
+        let p = run_to_end(spec);
+        assert_eq!((p.warnings, p.copied_files), (0, 4));
+        assert!(out.join("OneDrive").join("Attachments").join("b.txt").is_file() && out.join("OneDrive").join("Nothing").join("Here").is_dir());
+        assert!(!out.join("OneDrive").join("Desktop").exists());
+        let _ = fs::remove_dir_all(&base);
     }
 
     /// Copying a folder onto itself (or "moving" it there) must leave the files intact.
@@ -1871,6 +2046,7 @@ mod tests {
             last_error: None,
             last_os_error: None,
             timed_out: false,
+            online_only: false,
             snapshots: HashMap::new(),
             part_counter: 0,
         }
@@ -1902,20 +2078,67 @@ mod tests {
         let mut spec = spec_for(Mode::Backup, &base, &base);
 
         let mut flat = Vec::new();
-        walk_depth(&base, Path::new(""), &spec, false, &None, true, &mut flat, &mut Vec::new(), &cancel);
+        walk_depth(&base, Path::new(""), &spec, Junk::None, &None, true, &mut flat, &mut Vec::new(), &cancel);
         assert_eq!(rel_names(&flat), vec!["top.txt"]);
 
         spec.exclude_dir_names = vec!["node_*".into()];
         let mut files = Vec::new();
-        walk(&base, Path::new(""), &spec, false, &None, &mut files, &cancel);
+        walk(&base, Path::new(""), &spec, Junk::None, &None, &mut files, &cancel);
         let names = rel_names(&files);
         assert!(names.contains(&"a/keep.txt".to_string()));
         assert!(!names.iter().any(|n| n.contains("node_modules")));
 
         spec.bookmarks_only = true;
         let mut files = Vec::new();
-        walk(&base, Path::new(""), &spec, true, &None, &mut files, &cancel);
+        walk(&base, Path::new(""), &spec, Junk::Browser, &None, &mut files, &cancel);
         assert_eq!(rel_names(&files), vec!["Default/Bookmarks", "prof/bookmarkbackups/b.jsonlz4", "prof/places.sqlite"]);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Chat apps: caches, logs and temporary files stay behind, settings and databases don't.
+    #[test]
+    fn chat_app_junk_is_left_out() {
+        let base = temp("chat");
+        let keep = [
+            "Zoom/data/Zoom.us.ini",
+            "Zoom/data/busy.enc.db-journal",
+            "Zoom/data/zoomus.enc.db",
+            "discord/Local Storage/leveldb/000003.log",
+            "discord/settings.json",
+        ];
+        let junk = [
+            "Zoom/data/done.enc.db-journal",
+            "Zoom/data/empty.enc.db-journal",
+            "Zoom/data/zoomus.tmp.enc.db",
+            "Zoom/data/zoomus.zmdb.default.noenc.rlock.db",
+            "Zoom/data/zoomus.zmdb.default.noenc.rlock.db-journal",
+            "Zoom/logs/zoom_feedback/conf/zoom_memlog_1",
+            "discord/Cache/Cache_Data/data_0",
+            "discord/Crashpad/reports/a.dmp",
+            "discord/Local Storage/leveldb/LOG",
+        ];
+        for f in keep.iter().chain(&junk) {
+            let p = base.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "x").unwrap();
+        }
+        let data = base.join("Zoom").join("data");
+        fs::write(data.join("empty.enc.db-journal"), "").unwrap();
+        fs::write(data.join("done.enc.db-journal"), [0u8; 512]).unwrap();
+        // A change that was cut off: this journal is needed to repair the database.
+        fs::write(data.join("busy.enc.db-journal"), [&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7][..], &[0u8; 504]].concat()).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut spec = spec_for(Mode::Backup, &base, &base);
+        let list = |spec: &JobSpec, junk: Junk| {
+            let mut files = Vec::new();
+            walk(&base, Path::new(""), spec, junk, &None, &mut files, &cancel);
+            rel_names(&files)
+        };
+        let all = keep.len() + junk.len();
+        assert_eq!(list(&spec, Junk::Chat).len(), all);
+        spec.skip_browser_cache = true;
+        assert_eq!(list(&spec, Junk::None).len(), all);
+        assert_eq!(list(&spec, Junk::Chat), keep);
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -1966,7 +2189,7 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[2][0], "Say \"hi\", <b>");
         assert_eq!(rows[2][1], "1,2");
-        let html = report_html("Installed software", &["Name", "Version", "Publisher", "Installed on"], csv, Some(3));
+        let html = report_html(&PcInfo { name: "PC1".into(), windows: "Windows 11 Home".into(), ..Default::default() }, "Installed software", &["Name", "Version", "Publisher", "Installed on"], csv, Some(3));
         assert!(html.contains("<td>7-Zip 23.01 (x64)</td>"));
         assert!(html.contains("<td>2024-01-05</td>"));
         assert!(html.contains("Say &quot;hi&quot;, &lt;b&gt;"));

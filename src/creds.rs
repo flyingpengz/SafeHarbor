@@ -11,30 +11,70 @@ use std::path::Path;
 pub fn product_key_report() -> String {
     #[cfg(windows)]
     {
-        let nt = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
-        let mut out = String::from("SafeHarbor - Windows product key (this machine)\n\n");
-        if let Some(name) = reg_sz(nt, "ProductName") {
-            out.push_str(&format!("Windows edition: {name}\n"));
-        }
-        if let Some(id) = reg_sz(nt, "ProductId") {
-            out.push_str(&format!("Product ID: {id}\n"));
-        }
-        // DigitalProductId4 is the newer layout, with the key material further in.
-        let key = reg_binary(nt, "DigitalProductId4")
-            .and_then(|b| decode_key_at(&b, 0x328))
-            .filter(|k| !blank_key(k))
-            .or_else(|| reg_binary(nt, "DigitalProductId").and_then(|b| decode_product_key(&b)).filter(|k| !blank_key(k)));
-        match key {
-            Some(key) => out.push_str(&format!("Windows product key: {key}\n")),
-            None => out.push_str("Windows product key: (not a typed key - this PC uses a digital licence tied to the hardware or a Microsoft account)\n"),
-        }
-        out.push_str("\nNote: modern Windows and Office often use digital licences rather than a typed key, so a key may be absent.\n");
-        out
+        product_key_report_from("SOFTWARE", "this machine")
     }
     #[cfg(not(windows))]
     {
         String::from("Product-key export is only available on Windows.\n")
     }
+}
+
+/// The same report from any Windows' SOFTWARE registry, opened at `HKLM\<software>`.
+#[cfg(windows)]
+pub fn product_key_report_from(software: &str, whose: &str) -> String {
+    let nt = &format!(r"{software}\Microsoft\Windows NT\CurrentVersion");
+    let mut out = format!("SafeHarbor - Windows product key ({whose})\n\n");
+    let build = reg_sz(nt, "CurrentBuild").unwrap_or_default();
+    if let Some(name) = reg_sz(nt, "ProductName") {
+        out.push_str(&format!("Windows edition: {}\n", edition_name(&name, &build)));
+    }
+    if let Some(id) = reg_sz(nt, "ProductId") {
+        out.push_str(&format!("Product ID: {id}\n"));
+    }
+    // DigitalProductId4 is the newer layout, with the key material further in.
+    let key = reg_binary(nt, "DigitalProductId4")
+        .and_then(|b| decode_key_at(&b, 0x328))
+        .filter(|k| !blank_key(k))
+        .or_else(|| reg_binary(nt, "DigitalProductId").and_then(|b| decode_product_key(&b)).filter(|k| !blank_key(k)));
+    match &key {
+        Some(key) if generic_key(key) => out.push_str(&format!(
+            "Windows product key: {key}\n  This is Microsoft's public placeholder key, not one bought for this PC. It usually means a digital licence tied to its hardware or a Microsoft account, or a company's volume licence.\n"
+        )),
+        Some(key) => out.push_str(&format!("Windows product key: {key}\n")),
+        None => out.push_str("Windows product key: (not a typed key - this PC uses a digital licence tied to the hardware or a Microsoft account)\n"),
+    }
+    // Windows' own copy: often the key from before an upgrade or a digital licence.
+    if let Some(backup) = reg_sz(&format!(r"{nt}\SoftwareProtectionPlatform"), "BackupProductKeyDefault").filter(|b| !b.is_empty() && !generic_key(b) && key.as_ref() != Some(b)) {
+        out.push_str(&format!("Another key Windows has saved: {backup}\n"));
+    }
+    out.push_str("\nNote: modern Windows and Office often use digital licences rather than a typed key, so a key may be absent.\n");
+    out
+}
+
+/// Windows 11 still calls itself "Windows 10" in the registry; the build number tells them apart.
+#[cfg(any(windows, test))]
+fn edition_name(name: &str, build: &str) -> String {
+    if build.parse::<u32>().is_ok_and(|b| b >= 22000) { name.replacen("Windows 10", "Windows 11", 1) } else { name.to_string() }
+}
+
+/// The keys Microsoft publishes for installing Windows 10 and 11 without a licence. PCs with a
+/// digital or volume licence have one of these, and it activates nothing on another PC.
+#[cfg(any(windows, test))]
+fn generic_key(key: &str) -> bool {
+    const GENERIC: [&str; 11] = [
+        "YTMG3-N6DKC-DKB77-7M9GH-8HVX7", // Home
+        "4CPRK-NM3K3-X6XXQ-RXX86-WXCHW", // Home N
+        "BT79Q-G7N6G-PGBYW-4YWX6-6F4BT", // Home Single Language
+        "VK7JG-NPHTM-C97JM-9MPGT-3V66T", // Pro
+        "2B87N-8KFHP-DKV6R-Y2C8J-PKCKT", // Pro N
+        "DXG7C-N36C4-C4HTG-X4T3X-2YV77", // Pro for Workstations
+        "8PTT6-RNW4C-6V7J2-C2D3X-MHBPB", // Pro Education
+        "YNMGQ-8RYV3-4PGQ3-C8XTP-7CFBY", // Education
+        "XGVPP-NMH47-7TTHJ-W3FW7-8HV2C", // Enterprise
+        "W269N-WFGWX-YVC9B-4J6C9-T83GX", // Pro, volume licence
+        "NPPR9-FWDCX-D2C8J-H872K-2YT43", // Enterprise, volume licence
+    ];
+    GENERIC.contains(&key)
 }
 
 /// An empty key field decodes to all "B".
@@ -316,7 +356,7 @@ fn reg_binary(subkey: &str, value: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(windows)]
-fn reg_sz(subkey: &str, value: &str) -> Option<String> {
+pub fn reg_sz(subkey: &str, value: &str) -> Option<String> {
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
     let (sk, v) = (wide(subkey), wide(value));
     let mut size: u32 = 0;
@@ -837,6 +877,14 @@ mod tests {
         let key = super::decode_key_at(&blob, 0x328).unwrap();
         assert_eq!(key.len(), 29);
         assert_ne!(key, "BBBBB-BBBBB-BBBBB-BBBBB-BBBBB");
+    }
+
+    #[test]
+    fn windows_11_and_placeholder_keys() {
+        assert_eq!(super::edition_name("Windows 10 Pro", "22631"), "Windows 11 Pro");
+        assert_eq!(super::edition_name("Windows 10 Pro", "19045"), "Windows 10 Pro");
+        assert!(super::generic_key("VK7JG-NPHTM-C97JM-9MPGT-3V66T"));
+        assert!(!super::generic_key("ABCDE-FGHJK-MNPQR-TVWXY-23467"));
     }
 
     /// A blob whose key bytes are all zero decodes to all "B" (the first base-24 symbol).

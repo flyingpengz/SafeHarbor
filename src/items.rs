@@ -106,6 +106,10 @@ pub enum Gen {
     /// Not gathered: the local group policy folder is copied like any folder, then applied with
     /// `gpupdate` once restored.
     LocalPolicies,
+    /// Not gathered: copied fonts, added to Windows' list of fonts once restored (everyone's, and
+    /// the signed-in user's own).
+    Fonts,
+    UserFonts,
 }
 
 impl Gen {
@@ -288,6 +292,7 @@ pub static CATALOG: &[ItemDef] = &[
         &["{P}AppData\\Roaming\\Microsoft\\Windows\\Recent\\AutomaticDestinations\\f01b4d95cf55d32a.automaticDestinations-ms"],
         ("QA", YEL),
     ),
+    user("UserFonts", "Fonts installed for this user", PersonalFolders, &["{P}AppData\\Local\\Microsoft\\Windows\\Fonts"], false, ("Aa", GRY)),
     gen_in("MappedDrives", "Mapped network drives", PersonalFolders, Gen::MappedDrives, true, ("Z:", TEAL)),
     gen_in("Accessibility", "Accessibility, mouse & pointer settings", PersonalFolders, Gen::Accessibility, true, ("Ax", BLUE)),
     // ---- Web browsers ----
@@ -496,7 +501,8 @@ pub static CATALOG: &[ItemDef] = &[
     public("PublicDownloads", "Public downloads", &["{D}Users\\Public\\Downloads"], ("↓", TEAL)),
     public("ExpressInvoice", "NCH Express Invoice data", &["{D}ProgramData\\NCH Software\\ExpressInvoice"], ("EI", GRN)),
     public("QuickBooks", "Intuit QuickBooks data (experimental)", &["{D}Users\\Public\\Documents\\Intuit\\QuickBooks"], ("QB", GRN)),
-    public("Fonts", "Fonts", &["{D}Windows\\Fonts"], ("Aa", GRY)),
+    // Only the ones that didn't come with Windows (see fonts.rs).
+    public("Fonts", "Added fonts", &["{D}Windows\\Fonts"], ("Aa", GRY)),
     // Put back with gpupdate after a restore (see Gen::LocalPolicies).
     public("LocalPolicies", "Local group policies", &["{D}Windows\\System32\\GroupPolicy"], ("GP", GRY)),
     public_file(
@@ -575,10 +581,65 @@ pub const BROWSER_CACHE_DIRS: &[&str] = &[
     "crashes",
 ];
 
+/// What can be left out of a copied folder when "Skip cache & log files" is on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Junk {
+    None,
+    /// Browser profile: cache folders.
+    Browser,
+    /// Chat app: caches, logs, crash dumps and temporary databases.
+    Chat,
+}
+
+/// Chat apps whose folder mixes the person's data with files the app makes again by itself.
+/// Not Trillian or ICQ: their logs are the chat history.
+const CHAT_APPS: &[&str] = &["Discord", "Slack", "Signal", "Telegram", "Teams", "WhatsApp", "Zoom"];
+
+impl ItemDef {
+    pub fn junk(&self) -> Junk {
+        if self.browser {
+            Junk::Browser
+        } else if CHAT_APPS.contains(&self.id) {
+            Junk::Chat
+        } else {
+            Junk::None
+        }
+    }
+}
+
+/// Folders skipped inside chat apps.
+pub const CHAT_JUNK_DIRS: &[&str] = &[
+    "Cache",
+    "media_cache",
+    "Code Cache",
+    "GPUCache",
+    "GrShaderCache",
+    "ShaderCache",
+    "DawnCache",
+    "DawnGraphiteCache",
+    "DawnWebGPUCache",
+    "GraphiteDawnCache",
+    "CacheStorage",
+    "Crashpad",
+    "crashes",
+    "dumps",
+    "logs",
+];
+
+/// Files skipped inside chat apps. Never "*.log": the numbered .log files of a LevelDB folder
+/// (Local Storage, IndexedDB) hold its newest data. Its files named just LOG are plain logs.
+const CHAT_JUNK_FILES: &[&str] = &["*.tmp", "*.dmp", "*.tmp.enc.db", "*.rlock.db", "LOG", "LOG.old"];
+
+/// A chat app's temporary file, or one that belongs to a temporary database.
+pub fn is_chat_junk_file(name: &str) -> bool {
+    let base = ["-journal", "-wal", "-shm"].iter().find_map(|s| name.strip_suffix(s)).unwrap_or(name);
+    CHAT_JUNK_FILES.iter().any(|p| wildcard_match(p, base))
+}
+
 /// Turn a template into a real path.
 /// Personal folders Windows or OneDrive can move somewhere else (OneDrive "Known Folder Move"
 /// puts Desktop, Documents and Pictures under `OneDrive\`).
-const MOVABLE_FOLDERS: &[&str] = &["Desktop", "Documents", "Pictures", "Music", "Videos", "Downloads"];
+pub const MOVABLE_FOLDERS: &[&str] = &["Desktop", "Documents", "Pictures", "Music", "Videos", "Downloads"];
 
 pub fn resolve(template: &str, profile: &str, drive_root: &str) -> String {
     if !profile.is_empty() {
@@ -644,5 +705,22 @@ mod tests {
         assert!(wildcard_match("*~*.*", "~$doc.docx"));
         assert!(!wildcard_match("*.pst", "a.ost"));
         assert!(wildcard_match("a?c", "abc"));
+    }
+
+    #[test]
+    fn chat_junk() {
+        for id in CHAT_APPS {
+            assert_eq!(find(id).unwrap().junk(), Junk::Chat);
+        }
+        assert_eq!(find("Chrome").unwrap().junk(), Junk::Browser);
+        // Their logs are the chat history.
+        assert_eq!(find("Trillian").unwrap().junk(), Junk::None);
+        assert_eq!(find("ICQ").unwrap().junk(), Junk::None);
+        for name in ["zoomus.tmp.enc.db", "zoomus.tmp.enc.db-journal", "zoomus.zmdb.default.noenc.rlock.db", "x.rlock.db-journal", "a.dmp", "LOG", "LOG.old"] {
+            assert!(is_chat_junk_file(name), "{name}");
+        }
+        for name in ["zoomus.enc.db", "zoomus.zmdb.kvs.enc.db", "zoomus.enc.db-journal", "db.sqlite-wal", "Zoom.us.ini", "000003.log", "settings.json", "Cookies"] {
+            assert!(!is_chat_junk_file(name), "{name}");
+        }
     }
 }
