@@ -157,7 +157,7 @@ pub fn plan(data: &Path, source_drive: &str, system_drive: &str) -> Plan {
 }
 
 fn folder(path: PathBuf) -> Source {
-    Source::Dir { path, patterns: None, browser: false, flat: false }
+    Source::Dir { path, patterns: None, junk: crate::items::Junk::None, flat: false }
 }
 
 fn store_data(profile: &Path) -> PathBuf {

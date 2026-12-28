@@ -11,6 +11,7 @@ use crate::lively::{self, Moved};
 use crate::system;
 use serde::{Deserialize, Serialize};
 use crate::settings::{EmailSettings, LogKeep};
+use crate::items::Junk;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
@@ -112,9 +113,9 @@ impl AfterJob {
 
 #[derive(Clone, Debug)]
 pub enum Source {
-    /// Copy a folder. `patterns` limits it to matching file names; `browser` allows skipping caches;
+    /// Copy a folder. `patterns` limits it to matching file names; `junk` is what can be left out of it;
     /// `flat` copies only the files directly in the folder (not its subfolders).
-    Dir { path: PathBuf, patterns: Option<Vec<String>>, browser: bool, flat: bool },
+    Dir { path: PathBuf, patterns: Option<Vec<String>>, junk: Junk, flat: bool },
     File(PathBuf),
     Report(Report),
     /// Data gathered from this machine into a staging folder, then copied like a folder.
@@ -219,6 +220,7 @@ pub struct JobSpec {
     pub tasks: Vec<Task>,
     pub exclude_files: Vec<String>,
     pub exclude_dirs: Vec<PathBuf>,
+    /// Leave out browsers' caches, and chat apps' caches, logs and temporary files.
     pub skip_browser_cache: bool,
     pub on_exists: OnExists,
     pub purge: bool,
@@ -473,7 +475,7 @@ fn is_excluded_root(path: &Path, spec: &JobSpec) -> bool {
     })
 }
 
-fn is_excluded_dir(path: &Path, spec: &JobSpec, browser: bool) -> bool {
+fn is_excluded_dir(path: &Path, spec: &JobSpec, junk: Junk) -> bool {
     if is_excluded_root(path, spec) {
         return true;
     }
@@ -482,10 +484,26 @@ fn is_excluded_dir(path: &Path, spec: &JobSpec, browser: bool) -> bool {
     if spec.exclude_dir_names.iter().any(|p| if p.contains('\\') { items::wildcard_match(p, &path.to_string_lossy()) } else { items::wildcard_match(p, &name) }) {
         return true;
     }
-    if browser && spec.skip_browser_cache && !name.is_empty() {
-        return items::BROWSER_CACHE_DIRS.iter().any(|c| c.eq_ignore_ascii_case(&name));
+    if !spec.skip_browser_cache {
+        return false;
     }
-    false
+    let dirs = match junk {
+        Junk::None => return false,
+        Junk::Browser => items::BROWSER_CACHE_DIRS,
+        Junk::Chat => items::CHAT_JUNK_DIRS,
+    };
+    dirs.iter().any(|c| c.eq_ignore_ascii_case(&name))
+}
+
+/// A database journal with nothing left to undo: empty, or its header is blanked out (how SQLite
+/// marks it finished). Any other journal is needed to open its database after a crash, so it's
+/// copied; so is one that can't be read.
+fn is_finished_journal(path: &Path, name: &str, size: u64) -> bool {
+    if !name.ends_with("-journal") {
+        return false;
+    }
+    let mut header = [0u8; 28];
+    size == 0 || fs::File::open(path).and_then(|mut f| f.read_exact(&mut header)).is_ok_and(|_| header == [0u8; 28])
 }
 
 /// Browser files kept by "bookmarks only": Chromium's Bookmarks, Firefox's places database and
@@ -501,16 +519,16 @@ fn is_excluded_file(name: &str, spec: &JobSpec) -> bool {
 
 /// List the files of a folder (no links or junctions, so profile loops are avoided).
 /// Returns the folders that couldn't be read, relative to `dir`.
-fn walk(dir: &Path, rel: &Path, spec: &JobSpec, browser: bool, patterns: &Option<Vec<String>>, out: &mut Vec<(PathBuf, PathBuf, u64)>, cancel: &AtomicBool) -> Vec<PathBuf> {
+fn walk(dir: &Path, rel: &Path, spec: &JobSpec, junk: Junk, patterns: &Option<Vec<String>>, out: &mut Vec<(PathBuf, PathBuf, u64)>, cancel: &AtomicBool) -> Vec<PathBuf> {
     let mut unreadable = Vec::new();
-    walk_depth(dir, rel, spec, browser, patterns, false, out, &mut unreadable, cancel);
+    walk_depth(dir, rel, spec, junk, patterns, false, out, &mut unreadable, cancel);
     unreadable
 }
 
 #[allow(clippy::too_many_arguments)]
-fn walk_depth(dir: &Path, rel: &Path, spec: &JobSpec, browser: bool, patterns: &Option<Vec<String>>, flat: bool, out: &mut Vec<(PathBuf, PathBuf, u64)>, unreadable: &mut Vec<PathBuf>, cancel: &AtomicBool) {
+fn walk_depth(dir: &Path, rel: &Path, spec: &JobSpec, junk: Junk, patterns: &Option<Vec<String>>, flat: bool, out: &mut Vec<(PathBuf, PathBuf, u64)>, unreadable: &mut Vec<PathBuf>, cancel: &AtomicBool) {
     // The folder being copied is never left out by the folder exclusions themselves (only what's in it).
-    if cancel.load(Ordering::Relaxed) || (!rel.as_os_str().is_empty() && is_excluded_dir(dir, spec, browser)) || (rel.as_os_str().is_empty() && is_excluded_root(dir, spec)) {
+    if cancel.load(Ordering::Relaxed) || (!rel.as_os_str().is_empty() && is_excluded_dir(dir, spec, junk)) || (rel.as_os_str().is_empty() && is_excluded_root(dir, spec)) {
         return;
     }
     let rd = match fs::read_dir(dir) {
@@ -537,13 +555,13 @@ fn walk_depth(dir: &Path, rel: &Path, spec: &JobSpec, browser: bool, patterns: &
         let name_s = name.to_string_lossy();
         if ft.is_dir() {
             if !flat {
-                walk_depth(&e.path(), &rel.join(&name), spec, browser, patterns, false, out, unreadable, cancel);
+                walk_depth(&e.path(), &rel.join(&name), spec, junk, patterns, false, out, unreadable, cancel);
             }
         } else if ft.is_file() {
             if is_excluded_file(&name_s, spec) {
                 continue;
             }
-            if browser && spec.bookmarks_only && !is_bookmark_file(rel, &name_s) {
+            if junk == Junk::Browser && spec.bookmarks_only && !is_bookmark_file(rel, &name_s) {
                 continue;
             }
             if let Some(pats) = patterns {
@@ -551,7 +569,11 @@ fn walk_depth(dir: &Path, rel: &Path, spec: &JobSpec, browser: bool, patterns: &
                     continue;
                 }
             }
-            let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+            let meta = e.metadata();
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            if junk == Junk::Chat && spec.skip_browser_cache && (items::is_chat_junk_file(&name_s) || (meta.is_ok() && is_finished_journal(&e.path(), &name_s, size))) {
+                continue;
+            }
             out.push((e.path(), rel.join(&name), size));
         }
     }
@@ -610,14 +632,14 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
         }
         (ctx.repaint)();
         match &task.source {
-            Source::Dir { path, patterns, browser, flat } => {
+            Source::Dir { path, patterns, junk, flat } => {
                 if !path.is_dir() {
                     ctx.log(Level::Warning, format!("{}: Not found \"{}\"", task.label, path.display()));
                     continue;
                 }
                 let mut files = Vec::new();
                 let mut unreadable = Vec::new();
-                walk_depth(path, Path::new(""), &spec, *browser, patterns, *flat, &mut files, &mut unreadable, &ctx.cancel);
+                walk_depth(path, Path::new(""), &spec, *junk, patterns, *flat, &mut files, &mut unreadable, &ctx.cancel);
                 for rel in unreadable.iter().take(MAX_UNREADABLE_LOGGED) {
                     ctx.log(Level::Warning, format!("{}: Could not read the folder \"{}\", its files are not copied", task.label, path.join(rel).display()));
                 }
@@ -642,7 +664,7 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
                 match system::gather(*g) {
                     Ok(staging) => {
                         let mut files = Vec::new();
-                        walk(&staging, Path::new(""), &spec, false, &None, &mut files, &ctx.cancel);
+                        walk(&staging, Path::new(""), &spec, Junk::None, &None, &mut files, &ctx.cancel);
                         if files.is_empty() {
                             ctx.log(Level::Warning, format!("{}: nothing to save", task.label));
                         }
@@ -696,7 +718,7 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
         for (root, ti) in &purge_roots {
             let mut existing = Vec::new();
             let no_excl = JobSpec { exclude_dirs: vec![], exclude_files: vec![], ..spec.clone() };
-            walk(root, Path::new(""), &no_excl, false, &None, &mut existing, &ctx.cancel);
+            walk(root, Path::new(""), &no_excl, Junk::None, &None, &mut existing, &ctx.cancel);
             for (path, _, _) in existing {
                 if !wanted.contains(&path.to_string_lossy().to_lowercase()) && !keep_in_purge.iter().any(|k| path.starts_with(k)) {
                     match fs::remove_file(&path) {
@@ -1708,7 +1730,7 @@ mod tests {
         fs::write(src.join("skip.tmp"), "x").unwrap();
         let spec = JobSpec {
             mode: Mode::Backup,
-            tasks: vec![Task { label: "t".into(), source: Source::Dir { path: src.clone(), patterns: None, browser: false, flat: false }, target: dst.clone() }],
+            tasks: vec![Task { label: "t".into(), source: Source::Dir { path: src.clone(), patterns: None, junk: Junk::None, flat: false }, target: dst.clone() }],
             exclude_files: vec!["*.tmp".into()],
             exclude_dirs: vec![],
             skip_browser_cache: false,
@@ -1766,7 +1788,7 @@ mod tests {
     fn spec_for(mode: Mode, src: &Path, dst: &Path) -> JobSpec {
         JobSpec {
             mode,
-            tasks: vec![Task { label: "t".into(), source: Source::Dir { path: src.to_path_buf(), patterns: None, browser: false, flat: false }, target: dst.to_path_buf() }],
+            tasks: vec![Task { label: "t".into(), source: Source::Dir { path: src.to_path_buf(), patterns: None, junk: Junk::None, flat: false }, target: dst.to_path_buf() }],
             exclude_files: vec![],
             exclude_dirs: vec![],
             skip_browser_cache: false,
@@ -1902,20 +1924,67 @@ mod tests {
         let mut spec = spec_for(Mode::Backup, &base, &base);
 
         let mut flat = Vec::new();
-        walk_depth(&base, Path::new(""), &spec, false, &None, true, &mut flat, &mut Vec::new(), &cancel);
+        walk_depth(&base, Path::new(""), &spec, Junk::None, &None, true, &mut flat, &mut Vec::new(), &cancel);
         assert_eq!(rel_names(&flat), vec!["top.txt"]);
 
         spec.exclude_dir_names = vec!["node_*".into()];
         let mut files = Vec::new();
-        walk(&base, Path::new(""), &spec, false, &None, &mut files, &cancel);
+        walk(&base, Path::new(""), &spec, Junk::None, &None, &mut files, &cancel);
         let names = rel_names(&files);
         assert!(names.contains(&"a/keep.txt".to_string()));
         assert!(!names.iter().any(|n| n.contains("node_modules")));
 
         spec.bookmarks_only = true;
         let mut files = Vec::new();
-        walk(&base, Path::new(""), &spec, true, &None, &mut files, &cancel);
+        walk(&base, Path::new(""), &spec, Junk::Browser, &None, &mut files, &cancel);
         assert_eq!(rel_names(&files), vec!["Default/Bookmarks", "prof/bookmarkbackups/b.jsonlz4", "prof/places.sqlite"]);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Chat apps: caches, logs and temporary files stay behind, settings and databases don't.
+    #[test]
+    fn chat_app_junk_is_left_out() {
+        let base = temp("chat");
+        let keep = [
+            "Zoom/data/Zoom.us.ini",
+            "Zoom/data/busy.enc.db-journal",
+            "Zoom/data/zoomus.enc.db",
+            "discord/Local Storage/leveldb/000003.log",
+            "discord/settings.json",
+        ];
+        let junk = [
+            "Zoom/data/done.enc.db-journal",
+            "Zoom/data/empty.enc.db-journal",
+            "Zoom/data/zoomus.tmp.enc.db",
+            "Zoom/data/zoomus.zmdb.default.noenc.rlock.db",
+            "Zoom/data/zoomus.zmdb.default.noenc.rlock.db-journal",
+            "Zoom/logs/zoom_feedback/conf/zoom_memlog_1",
+            "discord/Cache/Cache_Data/data_0",
+            "discord/Crashpad/reports/a.dmp",
+            "discord/Local Storage/leveldb/LOG",
+        ];
+        for f in keep.iter().chain(&junk) {
+            let p = base.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "x").unwrap();
+        }
+        let data = base.join("Zoom").join("data");
+        fs::write(data.join("empty.enc.db-journal"), "").unwrap();
+        fs::write(data.join("done.enc.db-journal"), [0u8; 512]).unwrap();
+        // A change that was cut off: this journal is needed to repair the database.
+        fs::write(data.join("busy.enc.db-journal"), [&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7][..], &[0u8; 504]].concat()).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut spec = spec_for(Mode::Backup, &base, &base);
+        let list = |spec: &JobSpec, junk: Junk| {
+            let mut files = Vec::new();
+            walk(&base, Path::new(""), spec, junk, &None, &mut files, &cancel);
+            rel_names(&files)
+        };
+        let all = keep.len() + junk.len();
+        assert_eq!(list(&spec, Junk::Chat).len(), all);
+        spec.skip_browser_cache = true;
+        assert_eq!(list(&spec, Junk::None).len(), all);
+        assert_eq!(list(&spec, Junk::Chat), keep);
         let _ = fs::remove_dir_all(&base);
     }
 

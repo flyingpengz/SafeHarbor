@@ -575,6 +575,61 @@ pub const BROWSER_CACHE_DIRS: &[&str] = &[
     "crashes",
 ];
 
+/// What can be left out of a copied folder when "Skip cache & log files" is on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Junk {
+    None,
+    /// Browser profile: cache folders.
+    Browser,
+    /// Chat app: caches, logs, crash dumps and temporary databases.
+    Chat,
+}
+
+/// Chat apps whose folder mixes the person's data with files the app makes again by itself.
+/// Not Trillian or ICQ: their logs are the chat history.
+const CHAT_APPS: &[&str] = &["Discord", "Slack", "Signal", "Telegram", "Teams", "WhatsApp", "Zoom"];
+
+impl ItemDef {
+    pub fn junk(&self) -> Junk {
+        if self.browser {
+            Junk::Browser
+        } else if CHAT_APPS.contains(&self.id) {
+            Junk::Chat
+        } else {
+            Junk::None
+        }
+    }
+}
+
+/// Folders skipped inside chat apps.
+pub const CHAT_JUNK_DIRS: &[&str] = &[
+    "Cache",
+    "media_cache",
+    "Code Cache",
+    "GPUCache",
+    "GrShaderCache",
+    "ShaderCache",
+    "DawnCache",
+    "DawnGraphiteCache",
+    "DawnWebGPUCache",
+    "GraphiteDawnCache",
+    "CacheStorage",
+    "Crashpad",
+    "crashes",
+    "dumps",
+    "logs",
+];
+
+/// Files skipped inside chat apps. Never "*.log": the numbered .log files of a LevelDB folder
+/// (Local Storage, IndexedDB) hold its newest data. Its files named just LOG are plain logs.
+const CHAT_JUNK_FILES: &[&str] = &["*.tmp", "*.dmp", "*.tmp.enc.db", "*.rlock.db", "LOG", "LOG.old"];
+
+/// A chat app's temporary file, or one that belongs to a temporary database.
+pub fn is_chat_junk_file(name: &str) -> bool {
+    let base = ["-journal", "-wal", "-shm"].iter().find_map(|s| name.strip_suffix(s)).unwrap_or(name);
+    CHAT_JUNK_FILES.iter().any(|p| wildcard_match(p, base))
+}
+
 /// Turn a template into a real path.
 /// Personal folders Windows or OneDrive can move somewhere else (OneDrive "Known Folder Move"
 /// puts Desktop, Documents and Pictures under `OneDrive\`).
@@ -644,5 +699,22 @@ mod tests {
         assert!(wildcard_match("*~*.*", "~$doc.docx"));
         assert!(!wildcard_match("*.pst", "a.ost"));
         assert!(wildcard_match("a?c", "abc"));
+    }
+
+    #[test]
+    fn chat_junk() {
+        for id in CHAT_APPS {
+            assert_eq!(find(id).unwrap().junk(), Junk::Chat);
+        }
+        assert_eq!(find("Chrome").unwrap().junk(), Junk::Browser);
+        // Their logs are the chat history.
+        assert_eq!(find("Trillian").unwrap().junk(), Junk::None);
+        assert_eq!(find("ICQ").unwrap().junk(), Junk::None);
+        for name in ["zoomus.tmp.enc.db", "zoomus.tmp.enc.db-journal", "zoomus.zmdb.default.noenc.rlock.db", "x.rlock.db-journal", "a.dmp", "LOG", "LOG.old"] {
+            assert!(is_chat_junk_file(name), "{name}");
+        }
+        for name in ["zoomus.enc.db", "zoomus.zmdb.kvs.enc.db", "zoomus.enc.db-journal", "db.sqlite-wal", "Zoom.us.ini", "000003.log", "settings.json", "Cookies"] {
+            assert!(!is_chat_junk_file(name), "{name}");
+        }
     }
 }

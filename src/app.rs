@@ -2,7 +2,7 @@
 //! The drawing code is in ui.rs.
 
 use crate::engine::{self, AfterJob, BackupIndex, IndexEntry, JobHandle, JobSpec, Mode, OnExists, Source, Task};
-use crate::items::{self, Category, ItemDef, Kind, Scope, CATALOG};
+use crate::items::{self, Category, ItemDef, Junk, Kind, Scope, CATALOG};
 use crate::lively::{self, Moved};
 use crate::settings::Settings;
 use crate::system;
@@ -824,7 +824,7 @@ impl App {
                 for folder in &self.extra_folders {
                     let stored = PathBuf::from("AdditionalFolders").join(drive_less(folder));
                     let flat = self.extra_flat.contains(folder);
-                    tasks.push(Task { label: format!("Additional Folders - {}", folder), source: Source::Dir { path: folder.into(), patterns: None, browser: false, flat }, target: backup_root.join(&stored) });
+                    tasks.push(Task { label: format!("Additional Folders - {}", folder), source: Source::Dir { path: folder.into(), patterns: None, junk: Junk::None, flat }, target: backup_root.join(&stored) });
                     entries.push(IndexEntry { user: None, item: "AdditionalFolders".into(), template: folder.clone(), stored: stored.to_string_lossy().to_string(), is_file: false, extra: None });
                 }
                 for file in &self.extra_files {
@@ -837,7 +837,7 @@ impl App {
                     let stored = PathBuf::from("AdditionalFiles").join("Search");
                     tasks.push(Task {
                         label: format!("Search files on system drive ({})", self.wildcards.trim()),
-                        source: Source::Dir { path: PathBuf::from(&self.source_drive), patterns: Some(pats), browser: false, flat: false },
+                        source: Source::Dir { path: PathBuf::from(&self.source_drive), patterns: Some(pats), junk: Junk::None, flat: false },
                         target: backup_root.join(&stored),
                     });
                     entries.push(IndexEntry { user: None, item: "AdditionalFiles".into(), template: "{D}".into(), stored: stored.to_string_lossy().to_string(), is_file: false, extra: None });
@@ -954,7 +954,7 @@ impl App {
                         };
                         let src = root.join(&entry.stored);
                         for target in targets {
-                            let source = if entry.is_file { Source::File(src.clone()) } else { Source::Dir { path: src.clone(), patterns: None, browser: false, flat: false } };
+                            let source = if entry.is_file { Source::File(src.clone()) } else { Source::Dir { path: src.clone(), patterns: None, junk: Junk::None, flat: false } };
                             tasks.push(Task { label: label.clone(), source, target });
                         }
                     }
@@ -1029,7 +1029,7 @@ impl App {
                 for folder in &self.extra_folders {
                     let target = PathBuf::from(&self.system_drive).join(strip_drive(folder));
                     let flat = self.extra_flat.contains(folder);
-                    tasks.push(Task { label: format!("Additional Folders - {}", folder), source: Source::Dir { path: folder.into(), patterns: None, browser: false, flat }, target });
+                    tasks.push(Task { label: format!("Additional Folders - {}", folder), source: Source::Dir { path: folder.into(), patterns: None, junk: Junk::None, flat }, target });
                 }
                 for file in &self.extra_files {
                     let target = PathBuf::from(&self.system_drive).join(strip_drive(file));
@@ -1204,15 +1204,15 @@ fn is_whole_folder(item: &ItemDef) -> bool {
 fn make_source(item: &ItemDef, path: &str) -> Source {
     let p = PathBuf::from(path);
     match item.kind {
-        Kind::Patterns(pats) => Source::Dir { path: p, patterns: Some(pats.iter().map(|s| s.to_string()).collect()), browser: false, flat: false },
+        Kind::Patterns(pats) => Source::Dir { path: p, patterns: Some(pats.iter().map(|s| s.to_string()).collect()), junk: Junk::None, flat: false },
         Kind::File | Kind::Wallpaper => {
             if p.is_dir() {
-                Source::Dir { path: p, patterns: None, browser: item.browser, flat: false }
+                Source::Dir { path: p, patterns: None, junk: item.junk(), flat: false }
             } else {
                 Source::File(p)
             }
         }
-        Kind::Folder => Source::Dir { path: p, patterns: None, browser: item.browser, flat: false },
+        Kind::Folder => Source::Dir { path: p, patterns: None, junk: item.junk(), flat: false },
         Kind::Report(r) => Source::Report(r),
         Kind::Generated(g) => Source::Generated(g),
     }

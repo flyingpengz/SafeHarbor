@@ -140,13 +140,13 @@ impl App {
                         idx += 1;
                     }
                     if *cat == Category::WebBrowsers {
-                        // Browser cache option card.
+                        // Cache and log option card.
                         let r = cell(idx);
                         let resp = ui.allocate_rect(r, Sense::click());
                         ui.painter().rect_filled(r, egui::CornerRadius::same(RADIUS), if resp.hovered() { CARD_HOVER } else { CARD });
                         theme::check_box(ui.painter(), Rect::from_min_size(r.min + vec2(8.0, 8.0), vec2(19.0, 20.0)), self.skip_browser_cache, true);
-                        ui.painter().text(r.min + vec2(34.0, 18.0), Align2::LEFT_CENTER, "Skip browser cache files", font(17.0), INK);
-                        ui.painter().text(r.min + vec2(34.0, 52.0), Align2::LEFT_CENTER, "Leaves out cache folders for smaller, faster copies", font(14.0), INK_MUTED);
+                        ui.painter().text(r.min + vec2(34.0, 18.0), Align2::LEFT_CENTER, "Skip cache & log files", font(17.0), INK);
+                        ui.painter().text(r.min + vec2(34.0, 52.0), Align2::LEFT_CENTER, "Leaves out junk that browsers and chat apps make again", font(14.0), INK_MUTED);
                         if resp.clicked() {
                             self.skip_browser_cache = !self.skip_browser_cache;
                         }
@@ -584,7 +584,7 @@ impl App {
             opt_y += 22.0;
         };
         match self.mode {
-            Mode::Backup => option(ui, &mut self.skip_browser_cache, "Skip browser cache files"),
+            Mode::Backup => option(ui, &mut self.skip_browser_cache, "Skip cache & log files"),
             Mode::Restore | Mode::Transfer => option(ui, &mut self.remove_source, "Remove source files (saves disk space)"),
         }
         option(ui, &mut self.keep_folder_dates, "Keep folder dates (slower)");
