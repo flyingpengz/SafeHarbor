@@ -6,6 +6,7 @@
 
 #![allow(deprecated)] // filetime::set_file_mtime also works on folders, which std::fs::set_times does not on Windows
 
+use crate::cloud;
 use crate::items::{self, Gen, Report};
 use crate::lively::{self, Moved};
 use crate::system;
@@ -307,6 +308,8 @@ pub struct Progress {
     pub copied_bytes: u64,
     pub failed_files: u64,
     pub failed_bytes: u64,
+    /// Failed files whose contents are only in the cloud: trying them again here can't help.
+    pub online_only_files: u64,
     /// Files counted in `copied_files` that were left alone (already there, or deleted meanwhile).
     pub skipped_files: u64,
     /// Bytes of files left alone because they already existed (Skip / Keep newest).
@@ -319,7 +322,7 @@ pub struct Progress {
     pub prompt: Option<Prompt>,
     pub log_file: Option<PathBuf>,
     pub quit_requested: bool,
-    /// Files that could not be copied (or didn't match the original afterwards): label, source, target.
+    /// Files worth trying again: they could not be copied (or didn't match the original afterwards): label, source, target.
     pub failed: Vec<(String, PathBuf, PathBuf)>,
     /// Restore: the folders holding saved passwords (browsers, email), ready to import, then delete.
     pub passwords_dirs: Vec<PathBuf>,
@@ -335,6 +338,7 @@ impl Default for Progress {
             copied_bytes: 0,
             failed_files: 0,
             failed_bytes: 0,
+            online_only_files: 0,
             skipped_files: 0,
             skipped_bytes: 0,
             done_bytes: 0,
@@ -387,6 +391,8 @@ struct Ctx {
     last_os_error: Option<i32>,
     /// The last copy attempt gave up because it made no progress (no retries for it).
     timed_out: bool,
+    /// The last copy attempt failed because the file's contents are only in the cloud (no retries for it).
+    online_only: bool,
     /// Snapshots made for files in use, per drive ("c:\"): (ID, device), or why there's none.
     snapshots: HashMap<String, Result<(String, String), String>>,
     /// Numbers the temporary names of watched copies, so a stuck copy never touches a newer one.
@@ -456,6 +462,7 @@ pub fn start(spec: JobSpec, repaint: impl Fn() + Send + 'static) -> JobHandle {
         last_error: None,
         last_os_error: None,
         timed_out: false,
+        online_only: false,
         snapshots: HashMap::new(),
         part_counter: 0,
     };
@@ -903,11 +910,15 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
             Mode::Transfer => "Transfer job is finished!",
         };
         ctx.log(Level::Title, finished);
-        let (copied, failed) = {
+        let (copied, failed, online_only) = {
             let p = ctx.p.lock().unwrap();
-            (p.copied_files - p.skipped_files, p.failed_files)
+            (p.copied_files - p.skipped_files, p.failed_files, p.online_only_files)
         };
-        if failed == 0 && copied > 0 {
+        if online_only > 0 {
+            ctx.log(Level::Error, format!("{} file(s) are only online and were not copied. Sign in to OneDrive (or the cloud service they're in) to download them.", online_only));
+        }
+        let failed = failed - online_only;
+        if failed == 0 && online_only == 0 && copied > 0 {
             ctx.log(Level::Ok, format!("All {} copied files were checked and match the originals", copied));
         } else if failed > 0 {
             ctx.log(Level::Error, format!("{} file(s) could not be copied. Use \"Retry failed files\" to try them again.", failed));
@@ -1095,8 +1106,9 @@ fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists)
 
     // The original stays until every account that gets this file has its copy.
     let moving = spec.remove_source && spec.mode != Mode::Backup && job.last_use && !ctx.p.lock().unwrap().failed.iter().any(|f| f.1 == job.src);
-    // Same drive and moving: a rename is enough (it replaces a file already there).
-    if moving && same_drive(&job.src, &dst) {
+    // Same drive and moving: a rename is enough (it replaces a file already there). Not for a cloud
+    // file Windows can't open here: moved as it is, it still couldn't be opened.
+    if moving && same_drive(&job.src, &dst) && !cloud::is_blocked(&job.src) {
         if fs::rename(&job.src, &dst).is_ok() {
             done(ctx, job.size);
             return;
@@ -1114,7 +1126,7 @@ fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists)
         }
     }
     let mut attempt = 0;
-    while !ok && attempt < RETRIES && !ctx.cancelled() && !ctx.timed_out {
+    while !ok && attempt < RETRIES && !ctx.cancelled() && !ctx.timed_out && !ctx.online_only {
         attempt += 1;
         if !from.exists() {
             break;
@@ -1150,13 +1162,21 @@ fn copy_one(spec: &JobSpec, ctx: &mut Ctx, job: &FileJob, policy: &mut OnExists)
         return;
     }
     let why = ctx.last_error.take().map(|e| format!(" ({})", e)).unwrap_or_default();
-    ctx.log(Level::Error, format!("Copy failed{}. Skipping to next file \"{}\"", why, job.src.display()));
+    if ctx.online_only {
+        ctx.log(Level::Error, format!("Not copied, only online: \"{}\". Its contents are not on this drive, get it from OneDrive (or the cloud service it's in)", job.src.display()));
+    } else {
+        ctx.log(Level::Error, format!("Copy failed{}. Skipping to next file \"{}\"", why, job.src.display()));
+    }
     {
         let mut p = ctx.p.lock().unwrap();
         p.failed_files += 1;
         p.failed_bytes += job.size;
         p.done_bytes = p.finished_bytes();
-        p.failed.push((label.clone(), job.src.clone(), dst.clone()));
+        if ctx.online_only {
+            p.online_only_files += 1;
+        } else {
+            p.failed.push((label.clone(), job.src.clone(), dst.clone()));
+        }
     }
     // Is the target still there?
     if let Some(root) = drive_root(&dst) {
@@ -1232,7 +1252,7 @@ fn copy_matches(spec: &JobSpec, src: &Path, dst: &Path, listed: u64) -> bool {
 
 /// Compare two files byte for byte.
 fn same_contents(a: &Path, b: &Path) -> std::io::Result<bool> {
-    let (mut fa, mut fb) = (fs::File::open(a)?, fs::File::open(b)?);
+    let (mut fa, mut fb) = (cloud::open(a)?, fs::File::open(b)?);
     let (mut ba, mut bb) = (vec![0u8; CHUNK], vec![0u8; CHUNK]);
     loop {
         let na = read_full(&mut fa, &mut ba)?;
@@ -1347,6 +1367,7 @@ fn copy_once(spec: &JobSpec, ctx: &mut Ctx, src: &Path, dst: &Path, size: u64) -
     ctx.last_error = None;
     ctx.last_os_error = None;
     ctx.timed_out = false;
+    ctx.online_only = false;
     if spec.copy_timeout > 0 {
         return try_copy_watched(ctx, src, dst, spec.copy_timeout);
     }
@@ -1356,11 +1377,12 @@ fn copy_once(spec: &JobSpec, ctx: &mut Ctx, src: &Path, dst: &Path, size: u64) -
 fn note_error(ctx: &mut Ctx, e: &std::io::Error) {
     ctx.last_error = Some(e.to_string());
     ctx.last_os_error = e.raw_os_error();
+    ctx.online_only = cloud::is_online_only(e);
 }
 
 fn try_copy_direct(ctx: &mut Ctx, src: &Path, dst: &Path, size: u64) -> bool {
     let part = part_path(ctx, dst);
-    let copied = if size <= PROGRESS_COPY_THRESHOLD {
+    let copied = if size <= PROGRESS_COPY_THRESHOLD && !cloud::is_blocked(src) {
         fs::copy(src, &part).map(|_| {
             if let Ok(meta) = fs::metadata(src) {
                 keep_hidden(&part, &meta);
@@ -1488,7 +1510,7 @@ fn keep_hidden(dst: &Path, original: &fs::Metadata) {
 
 /// Copy `src` to `dst` in chunks, reporting the bytes written so far. Ok(false) when aborted.
 fn copy_stream(src: &Path, dst: &Path, abort: &AtomicBool, progress: impl Fn(u64)) -> std::io::Result<bool> {
-    let mut input = fs::File::open(src)?;
+    let mut input = cloud::open(src)?;
     let meta = input.metadata()?;
     let mut output = create_like(dst, &meta)?;
     let mut buf = vec![0u8; CHUNK];
@@ -1871,6 +1893,7 @@ mod tests {
             last_error: None,
             last_os_error: None,
             timed_out: false,
+            online_only: false,
             snapshots: HashMap::new(),
             part_counter: 0,
         }

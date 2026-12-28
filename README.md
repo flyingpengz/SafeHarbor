@@ -77,6 +77,8 @@ If a PC won't start, you can run SafeHarbor from Hiren's BootCD PE or another Wi
 
 It looks for the Windows installed on the PC's own drives and uses that one, not the rescue disk's. For a restore or transfer you can pick which drive to copy to, next to "To user on drive". Things that only work from inside a running Windows (saved passwords, Wi-Fi keys, printers, new accounts, scheduled backups) aren't available there. Save your backup to a real drive: the rescue disk's `X:` drive is only memory and is wiped when you restart.
 
+OneDrive files that were downloaded to the PC are copied like any other. Files that are only online (the ones with a cloud icon) have nothing on the drive to copy: SafeHarbor lists them as not copied, and you get them by signing in to OneDrive.
+
 A drive locked with BitLocker has to be unlocked first.
 
 ### Checking your download (optional)
