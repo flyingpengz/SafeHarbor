@@ -282,7 +282,7 @@ fn export_profile(login_db: &Path, key: &[u8; 32], csv_out: &Path) -> std::resul
             let note = csv_out.with_extension("NOT-EXPORTED.txt");
             let _ = std::fs::write(
                 &note,
-                format!("{unreadable} saved password(s) in this browser profile use the browser's newer encryption and could not be exported.\r\nUse the browser's own Export passwords option for those.\r\n"),
+                format!("{unreadable} saved password(s) in this browser profile are not in this backup: only the browser itself can export them.\r\nFor Chrome and Edge, back up again and click \"Open browser\" in the window that opens after Launch (SafeHarbor 0.5.4 or newer). In other browsers, use their own Export passwords option.\r\n"),
             );
         }
         Ok(count)

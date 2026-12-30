@@ -1422,6 +1422,9 @@ fn add_exports(spec: &JobSpec, label: &str, staging: &Path, ctx: &mut Ctx) {
 /// Delete the files the person exported, once the backup has the same passwords.
 fn delete_loose_exports(spec: &JobSpec, ctx: &mut Ctx) {
     let results: Vec<_> = spec.password_exports.iter().map(|(export, dir)| (&export.original, export.delete_original(dir))).collect();
+    for (export, dir) in &spec.password_exports {
+        export.remove_old_notes(dir);
+    }
     for (file, result) in results {
         match result {
             Ok(true) => ctx.log(Level::Ok, format!("Deleted the exported password file \"{}\": the backup has it", file.display())),
@@ -2065,6 +2068,12 @@ mod tests {
         let text = "name,url,username,password,note\na,https://a.example,me,s3cret,\n";
         fs::write(&loose, text).unwrap();
         fs::write(downloads.join("other.txt"), "x").unwrap();
+        // An earlier backup in the same folder couldn't export them, nor another profile's.
+        let saved = out.join("BrowserPasswords");
+        fs::create_dir_all(&saved).unwrap();
+        for note in ["Chrome_Default.NOT-EXPORTED.txt", "Chrome_Profile_1.NOT-EXPORTED.txt"] {
+            fs::write(saved.join(note), "x").unwrap();
+        }
         let profile = exports::Profile { browser: exports::Browser::Chrome, dir: "Default".into(), name: "Sam".into() };
         let export = exports::read(&loose, &profile).unwrap();
         let mut spec = spec_for(Mode::Backup, &downloads, &out.join("Downloads"));
@@ -2083,6 +2092,7 @@ mod tests {
         let p = run(spec.clone());
         assert_eq!(p.errors, 0, "{:#?}", p.log);
         assert_eq!(fs::read_to_string(out.join("BrowserPasswords").join("Chrome_Default.csv")).unwrap(), text);
+        assert!(!saved.join("Chrome_Default.NOT-EXPORTED.txt").exists() && saved.join("Chrome_Profile_1.NOT-EXPORTED.txt").exists());
         assert!(!loose.exists() && downloads.join("other.txt").exists());
         assert!(out.join("Downloads").join("other.txt").exists() && !out.join("Downloads").join("Chrome Passwords.csv").exists());
         assert!(!p.log.iter().any(|l| l.text.contains("s3cret")));
