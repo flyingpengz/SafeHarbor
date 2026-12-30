@@ -3,6 +3,7 @@
 
 use crate::app::{App, Modal, Screen, Tab, APP_NAME};
 use crate::engine::{self, BackupIndex, Mode, Phase};
+use crate::exports::{self, Browser};
 use crate::system;
 use crate::theme::{self, *};
 use crate::updater;
@@ -615,7 +616,11 @@ impl App {
         // Buttons of the admin and passwords boxes.
         let mut admin_yes = false;
         let mut open_folder: Option<PathBuf> = None;
-        let mut open_page: Option<(&str, &str)> = None;
+        let mut open_browser: Option<Browser> = None;
+        let mut export_open: Option<usize> = None;
+        let mut export_pick: Option<usize> = None;
+        let mut export_undo: Option<usize> = None;
+        let mut export_start = false;
         let mut delete_dirs: Option<Vec<PathBuf>> = None;
         let mut form = self.new_user.clone();
         let mut create_user = false;
@@ -628,7 +633,7 @@ impl App {
         let is_admin = self.is_admin;
         let mut close_and_run = false;
         let mut run_anyway = false;
-        let own_buttons = matches!(modal, Modal::AdminPrompt | Modal::Passwords(_) | Modal::NewUser | Modal::Schedule | Modal::Preferences | Modal::ClosePrograms(_));
+        let own_buttons = matches!(modal, Modal::AdminPrompt | Modal::Passwords(_) | Modal::NewUser | Modal::Schedule | Modal::Preferences | Modal::ClosePrograms(_) | Modal::ExportPasswords(_));
         let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(18)).corner_radius(CornerRadius::same(10));
         egui::Modal::new(egui::Id::unique("message")).frame(frame).show(ctx, |ui| {
             ui.set_width(if own_buttons { 520.0 } else { 460.0 });
@@ -712,6 +717,68 @@ impl App {
                         close_and_run = ui.add(egui::Button::new(egui::RichText::new(text).font(theme::bold(16.0)).color(Color32::WHITE)).fill(ACCENT)).clicked();
                     });
                 }
+                Modal::ExportPasswords(e) => {
+                    ui.label(egui::RichText::new("Export your browser passwords").font(theme::bold(19.0)));
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Chrome and Edge only give their passwords to you, so export them from each profile you want in the backup.").font(font(15.0)));
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        for (i, row) in e.rows.iter().enumerate() {
+                            let waiting = e.waiting.is_some_and(|(w, _)| w == i);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new(format!("{} ({})", row.profile.browser.name(), row.profile.name)).font(theme::bold(15.5)));
+                                match &row.export {
+                                    Some(x) => {
+                                        ui.label(egui::RichText::new(format!("{} password{} ready", x.count, if x.count == 1 { "" } else { "s" })).font(font(14.5)).color(ACCENT));
+                                        if ui.button(egui::RichText::new("Undo").font(font(14.5))).on_hover_text("Leave this file out of the backup, and don't delete it").clicked() {
+                                            export_undo = Some(i);
+                                        }
+                                    }
+                                    None => {
+                                        let text = if waiting { "Open again" } else { "Open browser" };
+                                        if ui.button(egui::RichText::new(text).font(font(14.5))).clicked() {
+                                            export_open = Some(i);
+                                        }
+                                        if ui.button(egui::RichText::new("Choose file...").font(font(14.5))).on_hover_text("If you already exported them, or saved the file somewhere else").clicked() {
+                                            export_pick = Some(i);
+                                        }
+                                    }
+                                }
+                            });
+                            if let Some(x) = &row.export {
+                                ui.label(egui::RichText::new(format!("{}", x.original.display())).font(font(13.5)).color(INK_MUTED));
+                                if x.in_onedrive() {
+                                    ui.label(egui::RichText::new("This is a OneDrive folder. Once the file is deleted, empty OneDrive's recycle bin too.").font(font(14.0)).color(WARN));
+                                }
+                            } else if waiting {
+                                let steps = format!(
+                                    "1. Paste into the address bar and press Enter (SafeHarbor copied {}).\n2. {}\n3. Confirm with your Windows PIN or password, and save the file in Downloads.\nSafeHarbor finds it by itself.",
+                                    row.profile.browser.page(),
+                                    row.profile.browser.export_steps()
+                                );
+                                ui.label(egui::RichText::new(steps).font(font(14.5)));
+                            }
+                            ui.add_space(6.0);
+                        }
+                    });
+                    if !e.error.is_empty() {
+                        ui.label(egui::RichText::new(&e.error).font(font(14.5)).color(ERR));
+                    }
+                    ui.label(egui::RichText::new("The passwords are kept in the backup in plain text: anyone who can open it can read them. SafeHarbor deletes the exported files once the backup has them.").font(font(14.5)).color(WARN));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(egui::RichText::new("  Cancel  ").font(font(16.0)))).clicked() {
+                            close = true;
+                        }
+                        ui.add_space(6.0);
+                        let text = match e.rows.iter().filter(|r| r.export.is_some()).count() {
+                            0 => "  Back up without them  ",
+                            n if n < e.rows.len() => "  Back up without the rest  ",
+                            _ => "  Start the backup  ",
+                        };
+                        export_start = ui.add(egui::Button::new(egui::RichText::new(text).font(theme::bold(16.0)).color(Color32::WHITE)).fill(ACCENT)).clicked();
+                    });
+                }
                 Modal::AdminPrompt => {
                     ui.label(egui::RichText::new("SafeHarbor isn't running as administrator").font(theme::bold(19.0)));
                     ui.add_space(6.0);
@@ -756,7 +823,7 @@ impl App {
                         ui.label(egui::RichText::new(format!("  \u{2022}  {f}")).font(font(14.5)));
                     }
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new("Chrome: on the page that opens, click Import passwords and pick the Chrome file. Edge: on its page, open the \u{22EF} menu, choose Import passwords and pick the Edge file. Firefox: Passwords, the \u{22EF} menu, Import from a File. Brave and Vivaldi: Settings, Passwords, Import. Email passwords (Outlook, Thunderbird) are for typing in when the account asks.").font(font(14.5)));
+                    ui.label(egui::RichText::new("Chrome and Edge: the buttons below open the browser and copy the address of its password page. Paste it in the address bar and press Enter. In Chrome, click Select file next to Import passwords. In Edge, choose to import from a passwords CSV file. Firefox: Passwords, the \u{22EF} menu, Import from a File. Brave and Vivaldi: Settings, Passwords, Import. Email passwords (Outlook, Thunderbird) are for typing in when the account asks.").font(font(14.5)));
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new("The files hold passwords in plain text: delete them once you've imported them.").font(font(14.5)).color(WARN));
                     ui.add_space(8.0);
@@ -764,11 +831,11 @@ impl App {
                         if ui.button(egui::RichText::new("Open the folder").font(font(15.0))).clicked() {
                             open_folder = dirs.first().cloned();
                         }
-                        if has("chrome") && ui.button(egui::RichText::new("Open Chrome's page").font(font(15.0))).clicked() {
-                            open_page = Some(("chrome", "chrome://password-manager/settings"));
+                        if has("chrome") && ui.button(egui::RichText::new("Open Chrome").font(font(15.0))).on_hover_text("Copies the address to paste").clicked() {
+                            open_browser = Some(Browser::Chrome);
                         }
-                        if has("edge") && ui.button(egui::RichText::new("Open Edge's page").font(font(15.0))).clicked() {
-                            open_page = Some(("msedge", "edge://settings/passwords"));
+                        if has("edge") && ui.button(egui::RichText::new("Open Edge").font(font(15.0))).on_hover_text("Copies the address to paste").clicked() {
+                            open_browser = Some(Browser::Edge);
                         }
                     });
                     ui.add_space(6.0);
@@ -1007,7 +1074,7 @@ impl App {
         }
         // Enter in the new-account box creates it (instead of closing the box).
         let is_new_user = matches!(self.modal, Some(Modal::NewUser));
-        let is_form = matches!(self.modal, Some(Modal::NewUser | Modal::Schedule | Modal::Preferences | Modal::ClosePrograms(_)));
+        let is_form = matches!(self.modal, Some(Modal::NewUser | Modal::Schedule | Modal::Preferences | Modal::ClosePrograms(_) | Modal::ExportPasswords(_)));
         if is_new_user && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
             create_user = true;
         }
@@ -1044,8 +1111,52 @@ impl App {
         if let Some(d) = open_folder {
             system::open_path(&d);
         }
-        if let Some((browser, url)) = open_page {
-            system::open_in_browser(browser, url);
+        if let Some(b) = open_browser {
+            ctx.copy_text(b.import_page().to_string());
+            system::open_browser(b.program(), None);
+        }
+        if let Some(Modal::ExportPasswords(e)) = &mut self.modal {
+            if let Some(i) = export_open {
+                let p = &e.rows[i].profile;
+                ctx.copy_text(p.browser.page().to_string());
+                system::open_browser(p.browser.program(), Some(&p.dir));
+                e.waiting = Some((i, std::time::SystemTime::now()));
+                e.error.clear();
+            }
+            if let Some(i) = export_undo {
+                e.rows[i].export = None;
+            }
+            if let Some(i) = export_pick {
+                if let Some(path) = rfd::FileDialog::new().set_title("Pick the exported passwords").add_filter("CSV file", &["csv"]).pick_file() {
+                    match exports::read(&path, &e.rows[i].profile) {
+                        Ok(export) => e.add(i, export),
+                        Err(why) => e.error = why,
+                    }
+                }
+            }
+            if let Some((i, since)) = e.waiting {
+                if e.checked.elapsed() > std::time::Duration::from_secs(1) {
+                    e.checked = std::time::Instant::now();
+                    if let Some(export) = exports::find(&exports::usual_folders(), since, &e.rows[i].profile) {
+                        e.add(i, export);
+                    }
+                }
+                ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            }
+            if export_start {
+                if let Some(Modal::ExportPasswords(e)) = self.modal.take() {
+                    self.close_programs_then_run(e.into_spec(), false, ctx);
+                }
+                return;
+            }
+            if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                // The exported files stay where they are, in plain text.
+                let left: Vec<String> = e.rows.iter().filter_map(|r| r.export.as_ref()).map(|x| format!("\"{}\"", x.original.display())).collect();
+                if !left.is_empty() {
+                    self.modal = Some(Modal::Message(format!("The backup didn't start. The passwords you exported are still in {}, in plain text. Delete them if you don't need them.", left.join(" and "))));
+                    return;
+                }
+            }
         }
         if let Some(dirs) = delete_dirs {
             let problems: Vec<String> = dirs.iter().filter_map(|d| std::fs::remove_dir_all(d).err().map(|e| format!("\"{}\" ({})", d.display(), e))).collect();

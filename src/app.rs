@@ -2,6 +2,7 @@
 //! The drawing code is in ui.rs.
 
 use crate::engine::{self, AfterJob, BackupIndex, IndexEntry, JobHandle, JobSpec, Mode, OnExists, Source, Task};
+use crate::exports::{self, Export};
 use crate::fonts;
 use crate::items::{self, Category, ItemDef, Junk, Kind, Scope, CATALOG};
 use crate::lively::{self, Moved};
@@ -52,6 +53,8 @@ pub enum Modal {
     AdminPrompt,
     /// After a restore: import the saved browser / email passwords, then delete the files.
     Passwords(Vec<PathBuf>),
+    /// Before a backup: export the passwords from Chrome and Edge.
+    ExportPasswords(Box<ExportPasswords>),
     /// Logs, Windows event log and email settings.
     Preferences,
     /// Save this backup as a scheduled task (or a script).
@@ -73,6 +76,53 @@ pub struct ClosePrograms {
     pub checked: std::time::Instant,
     /// Closing was tried, and these stayed open.
     pub stuck: Vec<Running>,
+}
+
+/// A backup that waits until the person has exported their browser passwords.
+pub struct ExportPasswords {
+    pub spec: JobSpec,
+    pub rows: Vec<ExportRow>,
+    /// The row whose browser was opened last, and when: a new export belongs to it.
+    pub waiting: Option<(usize, std::time::SystemTime)>,
+    pub checked: std::time::Instant,
+    pub error: String,
+}
+
+pub struct ExportRow {
+    pub profile: exports::Profile,
+    pub export: Option<Export>,
+}
+
+impl ExportPasswords {
+    pub fn new(spec: JobSpec, profiles: Vec<exports::Profile>) -> Self {
+        let rows = profiles.into_iter().map(|profile| ExportRow { profile, export: None }).collect();
+        ExportPasswords { spec, rows, waiting: None, checked: std::time::Instant::now(), error: String::new() }
+    }
+
+    /// Use this export for a row, unless another row already has the same one.
+    pub fn add(&mut self, row: usize, export: Export) {
+        self.waiting = None;
+        if let Some(other) = self.rows.iter().enumerate().find(|(i, r)| *i != row && r.export.as_ref().is_some_and(|e| e.same_as(&export))) {
+            self.error = format!("That file has the same passwords as the one for {} ({}). Export them from this profile.", other.1.profile.browser.name(), other.1.profile.name);
+            return;
+        }
+        self.error.clear();
+        self.rows[row].export = Some(export);
+    }
+
+    /// The backup, with what was exported.
+    pub fn into_spec(self) -> JobSpec {
+        let mut spec = self.spec;
+        if let Some(dir) = passwords_target(&spec) {
+            spec.password_exports = self.rows.into_iter().filter_map(|r| r.export).map(|e| (e, dir.clone())).collect();
+        }
+        spec
+    }
+}
+
+/// Where a backup of this PC puts the browser passwords, when it includes them.
+fn passwords_target(spec: &JobSpec) -> Option<PathBuf> {
+    spec.tasks.iter().find(|t| matches!(t.source, Source::Generated(items::Gen::BrowserPasswords))).map(|t| t.target.clone())
 }
 
 pub struct ScreenshotState {
@@ -593,6 +643,24 @@ impl App {
             let _ = std::fs::write(dir.join("Chrome_Default.csv"), "");
             let _ = std::fs::write(dir.join("Edge_Default.csv"), "");
             self.modal = Some(Modal::Passwords(vec![dir]));
+            return;
+        }
+        if page == "exports" {
+            self.set_mode(Mode::Backup);
+            let profile = |browser, dir: &str, name: &str| exports::Profile { browser, dir: dir.into(), name: name.into() };
+            let mut e = ExportPasswords::new(
+                self.build_spec(),
+                vec![profile(exports::Browser::Chrome, "Default", "Sam"), profile(exports::Browser::Chrome, "Profile 1", "Work"), profile(exports::Browser::Edge, "Default", "Profile 1")],
+            );
+            let file = std::env::temp_dir().join("SafeHarbor-preview-export.csv");
+            let _ = std::fs::write(&file, "name,url,username,password,note\na,b,c,d,\n");
+            if let Ok(mut export) = exports::read(&file, &e.rows[0].profile) {
+                export.original = PathBuf::from(r"C:\Users\Sam\Downloads\Chrome Passwords.csv");
+                e.rows[0].export = Some(export);
+            }
+            let _ = std::fs::remove_file(&file);
+            e.waiting = Some((1, std::time::SystemTime::now()));
+            self.modal = Some(Modal::ExportPasswords(Box::new(e)));
             return;
         }
         if page == "update" {
@@ -1178,6 +1246,7 @@ impl App {
             backup_root: if self.mode == Mode::Backup { Some(backup_root) } else { None },
             backup_location: if self.mode == Mode::Backup { Some(folder_path(&self.backup_location)) } else { None },
             index,
+            password_exports: vec![],
             set_wallpaper,
             apply_after,
             wallpaper_style,
@@ -1257,11 +1326,18 @@ impl App {
         self.settings.exclude_files = self.exclude_files.clone();
         self.settings.exclude_files_on = self.exclude_files_on;
         self.settings.save();
+        if self.mode == Mode::Backup && passwords_target(&spec).is_some() {
+            let profiles = exports::profiles();
+            if !profiles.is_empty() {
+                self.modal = Some(Modal::ExportPasswords(Box::new(ExportPasswords::new(spec, profiles))));
+                return;
+            }
+        }
         self.close_programs_then_run(spec, false, ctx);
     }
 
     /// Start the job, or first show the open programs that have to be closed for it.
-    fn close_programs_then_run(&mut self, spec: JobSpec, retry: bool, ctx: &egui::Context) {
+    pub fn close_programs_then_run(&mut self, spec: JobSpec, retry: bool, ctx: &egui::Context) {
         let open = programs::find(&spec.in_use);
         if open.is_empty() {
             self.run_job(spec, retry, ctx);
