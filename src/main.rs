@@ -16,6 +16,7 @@ mod app;
 mod cloud;
 mod creds;
 mod engine;
+mod exports;
 mod fonts;
 mod hive;
 mod items;

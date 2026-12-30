@@ -41,6 +41,10 @@ Open it up and you get three choices: **Back up**, **Restore**, or **Transfer**.
 
 SafeHarbor can also grab your **saved browser passwords**, your **Wi-Fi networks and keys**, your **Windows product key**, your **environment variables**, and your **Outlook account settings**. These are all off by default, so you have to tick them yourself.
 
+**Chrome and Edge passwords** need a minute of your time. Those browsers only give their newer passwords to you, not to other programs, so before the backup starts SafeHarbor opens each browser profile and shows you where its own Export button is. Windows asks for your PIN or password, you save the file, and SafeHarbor finds it, puts it in the backup and deletes the loose copy. Skip any profile you don't need. After a restore, you import the files on the browser's own page, and SafeHarbor deletes them when you say you're done. Scheduled backups can't do this part (nobody is there to click), so their log tells you what was left out.
+
+The passwords are in the backup as plain text. Anyone who can open the backup can read them.
+
 It only ever reads your own machine, and it never sends any of it anywhere. It just lands in your backup so you can carry it to a new PC. Treat those backups like the sensitive stuff they are.
 
 ## Options

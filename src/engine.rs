@@ -7,6 +7,7 @@
 #![allow(deprecated)] // filetime::set_file_mtime also works on folders, which std::fs::set_times does not on Windows
 
 use crate::cloud;
+use crate::exports::{self, Export};
 use crate::items::{self, Gen, Report};
 use crate::lively::{self, Moved};
 use crate::programs::{self, InUse};
@@ -249,6 +250,8 @@ pub struct JobSpec {
     /// Restore/transfer: a wallpaper picture to set as the signed-in user's desktop background
     /// once everything is copied.
     pub set_wallpaper: Option<PathBuf>,
+    /// Backup: passwords the person exported from their browsers, and where the backup keeps them.
+    pub password_exports: Vec<(Export, PathBuf)>,
     /// Restore: saved settings to put back once their folder is copied (Wi-Fi networks, icon layout).
     pub apply_after: Vec<(Gen, PathBuf)>,
     /// The old PC's wallpaper fit (WallpaperStyle, TileWallpaper), applied with `set_wallpaper`.
@@ -710,6 +713,9 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
                 ctx.log(Level::Info, format!("{}: gathering from this machine", task.label));
                 match system::gather(*g) {
                     Ok(staging) => {
+                        if *g == Gen::BrowserPasswords {
+                            add_exports(&spec, &task.label, &staging, ctx);
+                        }
                         let mut files = Vec::new();
                         walk(&staging, Path::new(""), &spec, Junk::None, &None, &mut files, &ctx.cancel);
                         if files.is_empty() {
@@ -727,6 +733,11 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
         }
     }
     let key = |p: &Path| p.to_string_lossy().to_lowercase();
+    // The loose password files (in Downloads, say) are in the backup with the other passwords.
+    if !spec.password_exports.is_empty() {
+        let loose: HashSet<String> = spec.password_exports.iter().map(|(e, _)| key(&e.original)).collect();
+        jobs.retain(|j| !loose.contains(&key(&j.src)));
+    }
     if !spec.no_repeats.is_empty() {
         let others: HashSet<String> = jobs.iter().filter(|j| !spec.no_repeats.contains(&j.label_idx)).map(|j| key(&j.src)).collect();
         jobs.retain(|j| !spec.no_repeats.contains(&j.label_idx) || !others.contains(&key(&j.src)));
@@ -959,6 +970,14 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
                     .map(|rd| rd.flatten().any(|e| e.path().extension().map(|x| x.eq_ignore_ascii_case("csv")).unwrap_or(false)))
                     .unwrap_or(false);
                 if has_csv {
+                    if *g == Gen::BrowserPasswords {
+                        for line in exports::split_for_import(dir, exports::CHROME_IMPORT_LIMIT) {
+                            match line {
+                                Ok(msg) => ctx.log(Level::Info, msg),
+                                Err(e) => ctx.log(Level::Warning, e),
+                            }
+                        }
+                    }
                     let what = if *g == Gen::BrowserPasswords { "Browser passwords are ready to import" } else { "Email account passwords are ready to use" };
                     ctx.log(Level::Info, format!("{} from \"{}\"", what, dir.display()));
                     ctx.p.lock().unwrap().passwords_dirs.push(dir.clone());
@@ -971,6 +990,8 @@ fn run(mut spec: JobSpec, ctx: &mut Ctx) {
             }
         }
     }
+
+    delete_loose_exports(&spec, ctx);
 
     // Gathered passwords, keys and Wi-Fi files are only in the backup now: remove the temporary copies,
     // unless some of them failed to copy (so "Retry failed" can still find them).
@@ -1378,6 +1399,39 @@ pub fn retry_spec(previous: &JobSpec, failed: &[(String, PathBuf, PathBuf)]) -> 
         wallpaper_style: None,
         email: None,
         ..previous.clone()
+    }
+}
+
+/// Put the passwords the person exported with the ones SafeHarbor gathered, and say in the log
+/// which browser profiles still have passwords that aren't in the backup.
+fn add_exports(spec: &JobSpec, label: &str, staging: &Path, ctx: &mut Ctx) {
+    for (export, _) in &spec.password_exports {
+        match export.save_in(staging) {
+            Ok(()) => ctx.log(Level::Info, format!("{}: {} password(s) exported by the browser, as \"{}\"", label, export.count, export.file_name)),
+            Err(e) => ctx.log(Level::Error, format!("{}: Unable to save \"{}\" ({})", label, export.file_name, e)),
+        }
+    }
+    for entry in fs::read_dir(staging).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Some(profile) = name.strip_suffix(".NOT-EXPORTED.txt") {
+            ctx.log(Level::Warning, format!("{label}: {profile} has passwords only the browser itself can export. They are not in this backup"));
+        }
+    }
+}
+
+/// Delete the files the person exported, once the backup has the same passwords.
+fn delete_loose_exports(spec: &JobSpec, ctx: &mut Ctx) {
+    let results: Vec<_> = spec.password_exports.iter().map(|(export, dir)| (&export.original, export.delete_original(dir))).collect();
+    for (file, result) in results {
+        match result {
+            Ok(true) => ctx.log(Level::Ok, format!("Deleted the exported password file \"{}\": the backup has it", file.display())),
+            // A second export can have replaced the first under the same name, and be deleted by now.
+            Err(e) if file.exists() => ctx.log(
+                Level::Warning,
+                format!("The exported password file \"{}\" is still there ({e}). It holds passwords in plain text: delete it when you no longer need it", file.display()),
+            ),
+            _ => {}
+        }
     }
 }
 
@@ -1915,6 +1969,7 @@ mod tests {
             backup_location: None,
             index: None,
             set_wallpaper: None,
+            password_exports: vec![],
             apply_after: vec![],
             wallpaper_style: None,
             lively: vec![],
@@ -1978,6 +2033,7 @@ mod tests {
             backup_location: None,
             index: None,
             set_wallpaper: None,
+            password_exports: vec![],
             apply_after: vec![],
             wallpaper_style: None,
             lively: vec![],
@@ -1993,6 +2049,51 @@ mod tests {
             event_log: false,
             email: None,
         }
+    }
+
+    /// Passwords the person exported to Downloads: in the backup once, with the other passwords,
+    /// and gone from Downloads after that. Jobs clear the shared temporary folder when they end,
+    /// so run it alone: `cargo test exported_passwords -- --ignored`.
+    #[test]
+    #[ignore = "other jobs running at the same time clear its temporary files"]
+    fn exported_passwords_are_backed_up_then_deleted() {
+        let base = std::env::temp_dir().join(format!("sh_exported_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (downloads, out) = (base.join("Downloads"), base.join("out"));
+        fs::create_dir_all(&downloads).unwrap();
+        let loose = downloads.join("Chrome Passwords.csv");
+        let text = "name,url,username,password,note\na,https://a.example,me,s3cret,\n";
+        fs::write(&loose, text).unwrap();
+        fs::write(downloads.join("other.txt"), "x").unwrap();
+        let profile = exports::Profile { browser: exports::Browser::Chrome, dir: "Default".into(), name: "Sam".into() };
+        let export = exports::read(&loose, &profile).unwrap();
+        let mut spec = spec_for(Mode::Backup, &downloads, &out.join("Downloads"));
+        spec.tasks.push(Task { label: "Passwords".into(), source: Source::Generated(Gen::BrowserPasswords), target: out.join("BrowserPasswords") });
+        spec.password_exports = vec![(export, out.join("BrowserPasswords"))];
+        let run = |spec: JobSpec| {
+            let handle = start(spec, || {});
+            loop {
+                std::thread::sleep(Duration::from_millis(20));
+                let p = handle.progress.lock().unwrap();
+                if p.phase == Phase::Done {
+                    return p.clone();
+                }
+            }
+        };
+        let p = run(spec.clone());
+        assert_eq!(p.errors, 0, "{:#?}", p.log);
+        assert_eq!(fs::read_to_string(out.join("BrowserPasswords").join("Chrome_Default.csv")).unwrap(), text);
+        assert!(!loose.exists() && downloads.join("other.txt").exists());
+        assert!(out.join("Downloads").join("other.txt").exists() && !out.join("Downloads").join("Chrome Passwords.csv").exists());
+        assert!(!p.log.iter().any(|l| l.text.contains("s3cret")));
+
+        // Left out of the backup by an exclusion: the loose file stays, with a warning.
+        fs::write(&loose, text).unwrap();
+        fs::remove_dir_all(&out).unwrap();
+        spec.exclude_files = vec!["*.csv".into()];
+        let p = run(spec);
+        assert!(loose.exists() && p.log.iter().any(|l| l.level == Level::Warning && l.text.contains("is still there")), "{:#?}", p.log);
+        let _ = fs::remove_dir_all(&base);
     }
 
     /// A OneDrive folder next to the Desktop it holds: nothing twice, empty folders kept. When it

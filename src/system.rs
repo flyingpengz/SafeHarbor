@@ -718,15 +718,21 @@ fn create_profile(_sid: &str, _name: &str) -> Result<String, String> {
     Err("only available on Windows".into())
 }
 
-/// Opens a page in a given browser (`chrome`, `msedge`...), for its own settings pages.
-pub fn open_in_browser(browser: &str, url: &str) {
+/// Opens a new window of Chrome or Edge, in one of its profiles (a folder name like "Profile 1")
+/// or the last used one.
+pub fn open_browser(browser: &str, profile: Option<&str>) {
     #[cfg(windows)]
     {
-        let _ = hidden(Command::new("cmd").args(["/c", "start", "", browser, url])).spawn();
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/c", "start", "", browser, "--new-window"]);
+        if let Some(p) = profile {
+            cmd.arg(format!("--profile-directory={p}"));
+        }
+        let _ = hidden(&mut cmd).spawn();
     }
     #[cfg(not(windows))]
     {
-        let _ = (browser, url);
+        let _ = (browser, profile);
     }
 }
 
