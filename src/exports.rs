@@ -182,6 +182,16 @@ impl Export {
         Ok(())
     }
 
+    /// Backing up again into the same folder: remove an earlier backup's note that these passwords
+    /// couldn't be exported, now that they're there.
+    pub fn remove_old_notes(&self, backup_dir: &Path) {
+        let file = backup_dir.join(&self.file_name);
+        if std::fs::read(&file).ok().as_ref() == Some(&*self.text) {
+            let _ = std::fs::remove_file(file.with_extension("NOT-EXPORTED.txt"));
+            let _ = std::fs::remove_file(backup_dir.join("README.txt"));
+        }
+    }
+
     /// Delete the loose file, if `backup_dir` really has the same passwords. `Ok(false)`: it was
     /// already gone. A file that changed since it was picked up is kept.
     pub fn delete_original(&self, backup_dir: &Path) -> Result<bool, String> {
